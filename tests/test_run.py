@@ -9,7 +9,7 @@ import unittest
 from contextlib import redirect_stderr
 from datetime import UTC, datetime, timedelta
 
-from helpers import ROOT, SCRIPT, Factory, failed, ok, task, usage_limit, write_files
+from helpers import ROOT, SCRIPT, Factory, c4e, failed, ok, task, temp_folder, usage_limit, write_files
 
 BUILT = {"result": ok(), "status": "built"}
 
@@ -309,6 +309,59 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(runner.wait(10), 128 + signal.SIGTERM)
         self.assertFalse((factory.queue / "logs" / "run.pid").exists())
         os.kill(session, 0)
+
+    def test_start_works_the_queue_in_a_detached_process_and_prints_its_pid(self):
+        factory = Factory(self, {"01-a.md": task(), "02-b.md": task(depends="01")}, {"01": [BUILT | {"sleep": 1}], "02": [BUILT]})
+        starter = self.cli(factory, "start", stdout=subprocess.PIPE, text=True)
+        out, _ = starter.communicate(timeout=10)
+        self.assertEqual(starter.returncode, 0)
+        pid = int(out)
+        self.assertEqual(os.getsid(pid), pid)
+        self.wait_for(lambda: not alive(pid))
+        self.assertEqual([factory.state("01"), factory.state("02")], ["built", "built"])
+        self.assertIn("no task can run", (factory.queue / "logs" / "nohup.out").read_text())
+
+    def test_start_refuses_while_a_run_holds_the_lock(self):
+        factory = Factory(self, {"01-a.md": task()}, {"01": [BUILT]})
+        holder = subprocess.Popen(["/bin/sleep", "60"])
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        write_files(factory.queue, {"logs/run.pid": f"{holder.pid}\n"})
+        starter = self.cli(factory, "start", stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out, err = starter.communicate(timeout=10)
+        self.assertEqual((starter.returncode, out), (1, ""))
+        self.assertIn(str(holder.pid), err)
+        self.assertFalse((factory.queue / "logs" / "nohup.out").exists())
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+class StopTest(unittest.TestCase):
+    def setUp(self):
+        self.queue = write_files(temp_folder(self), {"01-a.md": task(), "02-b.md": task()})
+
+    def test_stop_writes_an_empty_stop_or_one_holding_the_id(self):
+        self.assertEqual(c4e.main(["stop", str(self.queue)]), 0)
+        self.assertEqual((self.queue / "STOP").read_text(), "")
+        self.assertEqual(c4e.main(["stop", str(self.queue), "02"]), 0)
+        self.assertEqual((self.queue / "STOP").read_text(), "02")
+
+    def test_stop_with_only_an_id_stops_the_queue_in_the_current_folder(self):
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.queue)
+        self.assertEqual(c4e.main(["stop", "02"]), 0)
+        self.assertEqual((self.queue / "STOP").read_text(), "02")
+
+    def test_stop_refuses_an_id_that_is_no_task(self):
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(c4e.main(["stop", str(self.queue), "03"]), 1)
+        self.assertFalse((self.queue / "STOP").exists())
 
 
 class ConfigTest(unittest.TestCase):

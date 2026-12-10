@@ -2,8 +2,10 @@
 """Work a folder of task files, each in a fresh headless Claude Code session, until no task can run.
 
 usage:
-  claude4ever run [<queue>]   work the queue in the foreground
-  claude4ever list [<queue>]  each task's id, state and the ids it still waits on
+  claude4ever run [<queue>]          work the queue in the foreground
+  claude4ever start [<queue>]        work it in the background, output in <queue>/logs/nohup.out
+  claude4ever list [<queue>]         each task's id, state and the ids it still waits on
+  claude4ever stop [<queue>] [<id>]  stop before the next session, or once task <id> can no longer run
 
 <queue> is the folder of task files, by default the current directory.
 """
@@ -250,6 +252,11 @@ def lock_holder(path: Path) -> int | None:
     return pid
 
 
+def refuse_if_locked(path: Path):
+    if pid := lock_holder(path):
+        raise QueueError(f"{path}: claude4ever {pid} works this queue")
+
+
 @contextmanager
 def lock(path: Path):
     while True:
@@ -257,8 +264,7 @@ def lock(path: Path):
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
             break
         except FileExistsError:
-            if pid := lock_holder(path):
-                raise QueueError(f"{path}: claude4ever {pid} works this queue") from None
+            refuse_if_locked(path)
             path.unlink(missing_ok=True)
     with os.fdopen(fd, "w") as file:
         file.write(f"{os.getpid()}\n")
@@ -472,8 +478,26 @@ def run(queue: Path):
         signal.signal(signal.SIGTERM, previous)
 
 
-def queue_folder(arg: str | None) -> Path:
-    folder = Path(arg or ".").resolve()
+def start(queue: Path):
+    load_config(queue)
+    read_queue(queue)
+    logs = queue / "logs"
+    logs.mkdir(exist_ok=True)
+    refuse_if_locked(logs / "run.pid")
+    with (logs / "nohup.out").open("a") as out:
+        command = [sys.executable, "-I", str(Path(__file__).resolve()), "run", str(queue)]
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+    print(process.pid)
+
+
+def stop(queue: Path, id: str = ""):
+    if id and id not in {task.id for task in read_queue(queue)}:
+        raise QueueError(f"{queue}: no task has the id {id}")
+    (queue / "STOP").write_text(id, encoding="utf-8")
+
+
+def queue_folder(arg: str = ".") -> Path:
+    folder = Path(arg).resolve()
     if not folder.is_dir():
         raise QueueError(f"{folder}: no such folder")
     return folder
@@ -484,10 +508,16 @@ def main(argv: list[str]) -> int:
     try:
         match command, args:
             case "run", [] | [_]:
-                run(queue_folder(*args or [None]))
+                run(queue_folder(*args))
+            case "start", [] | [_]:
+                start(queue_folder(*args))
             case "list", [] | [_]:
-                for line in list_lines(read_queue(queue_folder(*args or [None]))):
+                for line in list_lines(read_queue(queue_folder(*args))):
                     print(line)
+            case "stop", [id] if not Path(id).is_dir():
+                stop(queue_folder(), id)
+            case "stop", [] | [_] | [_, _]:
+                stop(queue_folder(*args[:1]), *args[1:])
             case _:
                 print(__doc__.strip(), file=sys.stderr)
                 return 2
