@@ -69,6 +69,11 @@ class QueueTest(unittest.TestCase):
                 self.queue({"00-a.md": task(), "05-b.md": task(depends=line)})
             self.assertIn("05-b.md", str(raised.exception))
 
+    def test_a_backwards_range_is_an_error_that_names_the_file(self):
+        with self.assertRaises(c4e.QueueError) as raised:
+            self.queue({"00-a.md": task(), "01-b.md": task(), "02-c.md": task(depends="01 to 00.")})
+        self.assertIn("02-c.md", str(raised.exception))
+
     def test_two_files_with_one_id_are_an_error(self):
         with self.assertRaises(c4e.QueueError) as raised:
             self.queue({"01-a.md": task(), "01-b.md": task()})
@@ -98,7 +103,7 @@ class QueueTest(unittest.TestCase):
     def test_list_shows_ids_states_and_what_runnable_tasks_wait_on(self):
         folder = write_files(temp_folder(self), {
             "1-a.md": task("built"),
-            "2-b.md": task("blocked: no login", depends="1"),
+            "2-b.md": task("blocked: no login", depends="3"),
             "3-c.md": task("not started", depends="1, 2"),
             "15a-d.md": task("in progress", depends="1 to 3"),
         })

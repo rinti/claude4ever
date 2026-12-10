@@ -239,6 +239,8 @@ class RunTest(unittest.TestCase):
         rig = Rig(self, {"01-a.md": task(), "02-b.md": task("blocked: x")}, {"01": [BUILT]}, {"name": "proj"})
         rig.run()
         self.assertEqual(rig.tool_calls("caffeinate"), [["-is", "-w", str(os.getpid())]])
+        header = f"# proj factory: what needs the human\n\nItems follow the rules in {ROOT}/UNATTENDED.md. Tick an item when it is handled.\n"
+        self.assertEqual(rig.questions(), header)
         self.assertTrue(rig.run_log().endswith("no task can run\n01   built\n02   blocked\n"))
         [notification] = rig.tool_calls("osascript")
         self.assertEqual(notification[-2:], [f"The queue stopped. Read {rig.queue}/QUESTIONS.md.", "claude4ever proj"])
@@ -374,8 +376,14 @@ class StopTest(unittest.TestCase):
 
 
 class ConfigTest(unittest.TestCase):
-    def test_an_unknown_or_mistyped_key_fails_at_start_and_names_the_key(self):
-        for config, key in [({"sessions": 2}, "sessions"), ({"sessions_per_task": "2"}, "sessions_per_task")]:
+    def test_a_bad_setting_fails_at_start_and_names_the_key_or_path(self):
+        cases = [
+            ({"sessions": 2}, "sessions"),
+            ({"sessions_per_task": "2"}, "sessions_per_task"),
+            ({"workspace": "nowhere"}, "nowhere"),
+            ({"playbook": "nope.md"}, "nope.md"),
+        ]
+        for config, key in cases:
             with self.subTest(key):
                 rig = Rig(self, {"01-a.md": task()}, {"01": [BUILT]}, config)
                 with redirect_stderr(io.StringIO()) as err:
