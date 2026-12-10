@@ -12,7 +12,6 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "claude4ever"
 
-# Reads its argv, finds the task file in the prompt, and acts out the next step the scenario gives that task.
 FAKE_CLAUDE = """\
 import json, os, re, sys, time
 from pathlib import Path
@@ -49,15 +48,15 @@ time.sleep(step.get("sleep", 0))
 sys.exit(step.get("exit", 0))
 """
 
-# Records its argv. As `security`, it prints FAKE_KEYCHAIN_TOKEN, or fails as a missing item does.
 FAKE_TOOL = """\
 import json, os, sys
+ITEM_NOT_FOUND = 44
 with open(CALLS, "a") as file:
     file.write(json.dumps(sys.argv[1:]) + "\\n")
 if NAME == "security":
     token = os.environ.get("FAKE_KEYCHAIN_TOKEN")
     print(token or "", end="")
-    sys.exit(0 if token else 44)
+    sys.exit(0 if token else ITEM_NOT_FOUND)
 """
 
 
@@ -110,9 +109,7 @@ def write_script(path: Path, body: str, **constants):
     path.chmod(0o755)
 
 
-class Factory:
-    """A queue folder, a workspace, and fake tools first on PATH, for running claude4ever end to end."""
-
+class Rig:
     def __init__(self, test, tasks: dict[str, str], scenario: dict[str, list[dict]], config: dict | None = None):
         self.test = test
         self.root = temp_folder(test)
@@ -133,12 +130,11 @@ class Factory:
         lines = [f"{key} = {json.dumps(value)}" for key, value in config.items()]
         (self.queue / "claude4ever.toml").write_text("\n".join(lines) + "\n")
 
-    def run(self, on_sleep=None) -> list[float]:
-        """Runs `claude4ever run` in this process and returns the seconds it slept."""
-        sleeps = []
+    def run(self, on_sleep=None):
+        self.sleeps = []
 
         def sleep(seconds):
-            sleeps.append(seconds)
+            self.sleeps.append(seconds)
             if on_sleep:
                 on_sleep(seconds)
 
@@ -146,7 +142,6 @@ class Factory:
         self.output = io.StringIO()
         with mock.patch.dict(os.environ, environ, clear=True), mock.patch("time.sleep", sleep), redirect_stdout(self.output):
             self.code = c4e.main(["run", str(self.queue)])
-        return sleeps
 
     def state(self, id: str) -> str:
         return {task.id: task.state for task in c4e.read_queue(self.queue)}[id]

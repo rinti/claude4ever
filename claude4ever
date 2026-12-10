@@ -40,7 +40,7 @@ RESETS = re.compile(
 
 
 class QueueError(Exception):
-    """Something in the queue folder that the user has to fix."""
+    pass
 
 
 @dataclass(frozen=True)
@@ -321,16 +321,20 @@ class Factory:
     def states(self) -> dict[str, str]:
         return {task.id: task.state for task in read_queue(self.queue)}
 
-    def stop_request(self) -> str | None:
+    def stop_reason(self, tasks: list[Task]) -> str | None:
         try:
-            return self.stop.read_text(encoding="utf-8").strip()
+            until = self.stop.read_text(encoding="utf-8").strip()
         except FileNotFoundError:
             return None
+        if not until:
+            return "STOP file found"
+        if until not in {task.id for task in tasks if task.state in RUNNABLE}:
+            return f"STOP names {until}, which can no longer run"
+        return None
 
     def work(self):
         c = self.config
-        until = self.stop_request()
-        if until == "" or (until and self.states().get(until) not in RUNNABLE):
+        if self.stop_reason(read_queue(self.queue)):
             self.stop.unlink()
         env = os.environ | {
             "CLAUDE_EFFORT": c.effort,
@@ -377,12 +381,8 @@ class Factory:
         current, sessions, errors = None, 0, 0
         while True:
             tasks = read_queue(self.queue)
-            until = self.stop_request()
-            if until == "":
-                self.log("STOP file found")
-                return
-            if until and until not in {task.id for task in tasks if task.state in RUNNABLE}:
-                self.log(f"STOP names {until}, which can no longer run")
+            if reason := self.stop_reason(tasks):
+                self.log(reason)
                 return
             task = next_task(tasks)
             if task is None:
@@ -457,9 +457,9 @@ class Factory:
 
     def notify(self):
         if shutil.which("osascript"):
-            script = ["on run argv", "display notification (item 1 of argv) with title (item 2 of argv)", "end run"]
+            script = "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run"
             message = f"The queue stopped. Read {self.questions}."
-            subprocess.run(["osascript", *(arg for line in script for arg in ("-e", line)), message, f"claude4ever {self.config.name}"])
+            subprocess.run(["osascript", "-e", script, message, f"claude4ever {self.config.name}"])
 
 
 def run(queue: Path):
