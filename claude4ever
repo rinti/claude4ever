@@ -7,16 +7,23 @@ usage:
 <queue> is the folder of task files, by default the current directory.
 """
 
+import json
 import re
 import sys
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 STATUS = re.compile(r"^- Status:[ \t]*(.*)$", re.M)
 DEPENDS = re.compile(r"^- Depends on:[ \t]*(.*)$", re.M)
 STATES = ("done", "built", "blocked", "in progress", "not started")
 SATISFIED = {"done", "built"}
 RUNNABLE = {"in progress", "not started"}
+# "your 5-hour limit resets 8:20am (Europe/Stockholm)", and a weekly limit with a date: "resets Dec 11, 3am"
+RESETS = re.compile(
+    r"resets (?:(?P<mon>[A-Z][a-z]{2}) (?P<day>\d{1,2}),? (?:at )?)?(?P<h>\d{1,2})(?::(?P<m>\d{2}))?\s?(?P<ap>am|pm)(?: \((?P<tz>[^)]+)\))?"
+)
 
 
 class QueueError(Exception):
@@ -92,6 +99,69 @@ def list_lines(tasks: list[Task]) -> list[str]:
         waits = waits_on(task, states) if task.state in RUNNABLE else []
         lines.append(f"{task.id:4} {task.state:12} {'waits on ' + ', '.join(waits) if waits else ''}".rstrip())
     return lines
+
+
+@dataclass(frozen=True)
+class Ok:
+    def __str__(self):
+        return "ok"
+
+
+@dataclass(frozen=True)
+class Error:
+    text: str
+
+    def __str__(self):
+        return f"error: {self.text}"
+
+
+@dataclass(frozen=True)
+class Limit:
+    seconds: int
+
+    def __str__(self):
+        return "usage limit"
+
+
+type Outcome = Ok | Error | Limit
+
+
+def read_outcome(log: Path, unread_wait: int, now: datetime | None = None) -> Outcome:
+    result = None
+    if log.exists():
+        with log.open(encoding="utf-8", errors="replace") as lines:
+            for line in lines:
+                if '"type":"result"' in line:
+                    try:
+                        result = json.loads(line)
+                    except ValueError:
+                        continue
+    if result is None:
+        return Error("the log has no result")
+    text = str(result.get("result"))
+    # Checked first: the spend limit ends a session with subtype success and is_error.
+    if result.get("api_error") == "usage_limit_reached" or re.search(r"limit\b.* resets ", text):
+        return Limit(seconds_to_reset(text, unread_wait, now))
+    if result.get("is_error") or result.get("subtype") != "success":
+        return Error(f"{result.get('subtype')} {text[:300]}")
+    return Ok()
+
+
+def seconds_to_reset(text: str, unread_wait: int, now: datetime | None = None) -> int:
+    m = RESETS.search(text)
+    if not m:
+        return unread_wait
+    tz = ZoneInfo(m["tz"]) if m["tz"] else None
+    now = now or datetime.now(tz).astimezone(tz)
+    hour = int(m["h"]) % 12 + (12 if m["ap"] == "pm" else 0)
+    at = now.replace(hour=hour, minute=int(m["m"] or 0), second=0, microsecond=0)
+    if m["mon"]:
+        at = at.replace(month=datetime.strptime(m["mon"], "%b").month, day=int(m["day"]))
+        if at < now - timedelta(days=1):
+            at = at.replace(year=at.year + 1)
+    elif at <= now:
+        at += timedelta(days=1)
+    return max(60, int((at - now).total_seconds()) + 120)
 
 
 def queue_folder(arg: str | None) -> Path:
