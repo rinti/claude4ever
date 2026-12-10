@@ -1,0 +1,45 @@
+# claude4ever reads this file from the queue folder. Every key is optional,
+# and relative paths resolve against the queue folder.
+
+# The sessions' working directory. Default: the git top level of the queue
+# folder, else the queue folder.
+workspace = "."
+
+# The slash command each prompt starts with. "" means none.
+# Default: "/pstack:poteto-mode"
+skill = ""
+
+# A project playbook that each session follows, beside UNATTENDED.md.
+# playbook = "../.agents/playbooks/my-task.md"
+
+# A shell command run in the workspace before the first session. When it
+# exits non-zero, the run stops.
+# preflight = "git diff --quiet"
+
+# The reasoning effort of each session.
+# effort = "high"
+
+# Sessions that end with the task unbuilt before the task is blocked.
+# sessions_per_task = 2
+
+# Seconds to wait after a session that ended in an error.
+# error_wait = 1200
+
+# Errors in a row, then the run stops.
+# errors_in_a_row = 6
+
+# Seconds. A shorter session that leaves the task unbuilt counts as an error.
+# shortest_session = 600
+
+# Milliseconds a session waits for its background agents after its last turn.
+# bg_wait_ceiling_ms = 28800000
+
+# Seconds to wait for a usage limit whose reset time the message does not give.
+# unread_reset_wait = 1800
+
+# The macOS keychain service that holds a `claude setup-token` token.
+# "" means none: the sessions use the interactive login.
+# keychain = "claude-factory-oauth"
+
+# The session name prefix. Default: the queue folder's name.
+# name = "example"

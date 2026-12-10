@@ -2,7 +2,7 @@ import io
 import unittest
 from contextlib import redirect_stdout
 
-from helpers import c4e, task, temp_folder, write_files
+from helpers import ROOT, c4e, task, temp_folder, write_files
 
 PARITY_20 = (
     "00 to 18. Every journey ticket and 18 add to or change the export setting, so this one comes after them "
@@ -116,6 +116,13 @@ class QueueTest(unittest.TestCase):
             "3    not started  waits on 2",
             "15a  in progress  waits on 2, 3",
         ])
+
+
+class ExampleTest(unittest.TestCase):
+    def test_the_example_is_a_queue_of_two_tasks_with_a_valid_config(self):
+        example = ROOT / "example"
+        self.assertEqual([(t.id, t.depends) for t in c4e.read_queue(example)], [("01", ()), ("02", ("01",))])
+        self.assertEqual(c4e.load_config(example).workspace, str(example))
 
 
 if __name__ == "__main__":
