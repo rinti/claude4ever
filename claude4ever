@@ -1,0 +1,121 @@
+#!/usr/bin/env -S python3 -I
+"""Work a folder of task files, each in a fresh headless Claude Code session, until no task can run.
+
+usage:
+  claude4ever list [<queue>]  each task's id, state and the ids it still waits on
+
+<queue> is the folder of task files, by default the current directory.
+"""
+
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+STATUS = re.compile(r"^- Status:[ \t]*(.*)$", re.M)
+DEPENDS = re.compile(r"^- Depends on:[ \t]*(.*)$", re.M)
+STATES = ("done", "built", "blocked", "in progress", "not started")
+SATISFIED = {"done", "built"}
+RUNNABLE = {"in progress", "not started"}
+
+
+class QueueError(Exception):
+    """Something in the queue folder that the user has to fix."""
+
+
+@dataclass(frozen=True)
+class Task:
+    id: str
+    path: Path
+    state: str
+    depends: tuple[str, ...]
+
+
+def read_queue(folder: Path) -> list[Task]:
+    found = []
+    for path in sorted(folder.glob("*.md"), key=lambda p: (natural(p.name), p.name)):
+        if path.name.endswith(".todo.md") or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        if status := STATUS.search(text):
+            depends = DEPENDS.search(text)
+            found.append((path, parse_state(path, status[1]), depends[1] if depends else ""))
+    ids = [path.stem.split("-")[0] for path, _, _ in found]
+    for i, id in enumerate(ids):
+        if id in ids[:i]:
+            raise QueueError(f"{found[i][0]}: {found[ids.index(id)][0].name} has the same id {id}")
+    return [Task(id, path, state, parse_depends(path, line, ids)) for id, (path, state, line) in zip(ids, found)]
+
+
+def natural(name: str) -> list:
+    return [int(part) if i % 2 else part for i, part in enumerate(re.split(r"([0-9]+)", name))]
+
+
+def parse_state(path: Path, status: str) -> str:
+    for state in STATES:
+        if status.startswith(state):
+            return state
+    raise QueueError(f"{path}: Status {status!r} starts with none of {', '.join(STATES)}")
+
+
+def parse_depends(path: Path, line: str, ids: list[str]) -> tuple[str, ...]:
+    line = re.sub(r"\([^)]*\)", "", line).split(". ", 1)[0].strip().removesuffix(".")
+    if line.strip().lower() in ("", "nothing", "none"):
+        return ()
+    depends = []
+    for part in filter(None, (p.strip() for p in line.split(","))):
+        span = re.fullmatch(r"(\S+) to (\S+)", part)
+        ends = span.groups() if span else (part,)
+        for id in ends:
+            if id not in ids:
+                raise QueueError(f"{path}: Depends on names {id!r}, which is no task in the queue")
+        first, last = ids.index(ends[0]), ids.index(ends[-1])
+        if first > last:
+            raise QueueError(f"{path}: Depends on range {part!r} runs backwards")
+        depends += ids[first : last + 1]
+    return tuple(depends)
+
+
+def waits_on(task: Task, states: dict[str, str]) -> list[str]:
+    return [id for id in task.depends if states[id] not in SATISFIED]
+
+
+def next_task(tasks: list[Task]) -> Task | None:
+    states = {task.id: task.state for task in tasks}
+    return next((task for task in tasks if task.state in RUNNABLE and not waits_on(task, states)), None)
+
+
+def list_lines(tasks: list[Task]) -> list[str]:
+    states = {task.id: task.state for task in tasks}
+    lines = []
+    for task in tasks:
+        waits = waits_on(task, states) if task.state in RUNNABLE else []
+        lines.append(f"{task.id:4} {task.state:12} {'waits on ' + ', '.join(waits) if waits else ''}".rstrip())
+    return lines
+
+
+def queue_folder(arg: str | None) -> Path:
+    folder = Path(arg or ".").resolve()
+    if not folder.is_dir():
+        raise QueueError(f"{folder}: no such folder")
+    return folder
+
+
+def main(argv: list[str]) -> int:
+    command, *args = argv or [""]
+    try:
+        match command, args:
+            case "list", [] | [_]:
+                for line in list_lines(read_queue(queue_folder(*args or [None]))):
+                    print(line)
+            case _:
+                print(__doc__.strip(), file=sys.stderr)
+                return 2
+    except QueueError as err:
+        print(f"claude4ever: {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
