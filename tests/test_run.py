@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import signal
 import subprocess
@@ -241,6 +242,41 @@ class RunTest(unittest.TestCase):
         self.assertEqual(factory.code, 0)
         self.assertIn("01-a.md: Status 'finished'", factory.run_log())
         self.assertEqual(len(factory.tool_calls("osascript")), 1)
+
+    def earlier_session(self, name):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "--name", name])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def test_a_session_an_earlier_run_left_running_is_waited_for_and_reported(self):
+        factory = Factory(
+            self,
+            {"01-a.md": task("built"), "02-b.md": task("in progress")},
+            {"02": [BUILT]},
+            {"name": "proj", "unread_reset_wait": 33},
+        )
+        write_files(factory.queue, {"logs/02-1.jsonl": json.dumps(usage_limit("Limit reached."), separators=(",", ":"))})
+        earlier = self.earlier_session("proj-02-1")
+
+        def end_it(seconds):
+            if seconds == 60:
+                earlier.terminate()
+                earlier.wait()
+
+        self.assertEqual(factory.run(on_sleep=end_it), [60, 33])
+        log = factory.run_log()
+        self.assertIn("waiting for the session an earlier run started", log)
+        self.assertIn("end 02 session 1 (started by an earlier run): usage limit, status in progress", log)
+        [session] = factory.sessions()
+        self.assertEqual(session["argv"][9], "proj-02-2")
+
+    def test_sessions_of_another_queue_are_not_waited_for(self):
+        factory = Factory(self, {"01-a.md": task()}, {"01": [BUILT]}, {"name": "proj"})
+        self.earlier_session("proj2-01-1")
+        self.earlier_session("proj-x-01-1")
+        self.assertEqual(factory.run(), [])
+        self.assertEqual(factory.state("01"), "built")
 
     def test_no_claude_on_path_stops_before_any_session(self):
         factory = Factory(self, {"01-a.md": task()}, {"01": [BUILT]})

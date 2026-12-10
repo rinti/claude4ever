@@ -269,6 +269,16 @@ def lock(path: Path):
             path.unlink()
 
 
+def sessions_named(named: re.Pattern) -> dict[int, tuple[str, str]]:
+    ps = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True, check=True)
+    sessions = {}
+    for line in ps.stdout.splitlines():
+        pid, _, command = line.strip().partition(" ")
+        if found := named.search(command):
+            sessions[int(pid)] = found.groups()
+    return sessions
+
+
 @contextmanager
 def awake():
     if not shutil.which("caffeinate"):
@@ -339,7 +349,22 @@ class Factory:
         if c.preflight and (code := subprocess.run(c.preflight, shell=True, cwd=c.workspace).returncode):
             self.log(f"the preflight {c.preflight!r} exited {code}")
             return
+        self.adopt()
         self.loop(env)
+
+    def adopt(self):
+        named = re.compile(rf"--name {re.escape(self.config.name)}-([^\s-]+)-([0-9]+)(?:\s|$)")
+        adopted = {}
+        while running := sessions_named(named):
+            if not adopted:
+                self.log("waiting for the session an earlier run started")
+            adopted |= running
+            time.sleep(60)
+        for id, n in adopted.values():
+            outcome = read_outcome(self.logs / f"{id}-{n}.jsonl", self.config.unread_reset_wait)
+            self.log(f"end {id} session {n} (started by an earlier run): {outcome}, status {self.states().get(id)}")
+            if isinstance(outcome, Limit):
+                self.wait_for_reset(outcome)
 
     def loop(self, env: dict[str, str]):
         c = self.config
