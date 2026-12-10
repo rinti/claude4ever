@@ -2,19 +2,30 @@
 """Work a folder of task files, each in a fresh headless Claude Code session, until no task can run.
 
 usage:
+  claude4ever run [<queue>]   work the queue in the foreground
   claude4ever list [<queue>]  each task's id, state and the ids it still waits on
 
 <queue> is the folder of task files, by default the current directory.
 """
 
+import dataclasses
+import glob
 import json
+import os
 import re
+import shutil
+import signal
+import subprocess
 import sys
+import time
+import tomllib
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+UNATTENDED = Path(__file__).resolve().parent / "UNATTENDED.md"
 STATUS = re.compile(r"^- Status:[ \t]*(.*)$", re.M)
 DEPENDS = re.compile(r"^- Depends on:[ \t]*(.*)$", re.M)
 STATES = ("done", "built", "blocked", "in progress", "not started")
@@ -81,6 +92,11 @@ def parse_depends(path: Path, line: str, ids: list[str]) -> tuple[str, ...]:
             raise QueueError(f"{path}: Depends on range {part!r} runs backwards")
         depends += ids[first : last + 1]
     return tuple(depends)
+
+
+def block(task: Task, reason: str):
+    text = task.path.read_text(encoding="utf-8")
+    task.path.write_text(STATUS.sub(lambda _: f"- Status: blocked: {reason}", text, count=1), encoding="utf-8")
 
 
 def waits_on(task: Task, states: dict[str, str]) -> list[str]:
@@ -164,6 +180,273 @@ def seconds_to_reset(text: str, unread_wait: int, now: datetime | None = None) -
     return max(60, int((at - now).total_seconds()) + 120)
 
 
+@dataclass(frozen=True)
+class Config:
+    workspace: str = ""
+    skill: str = "/pstack:poteto-mode"
+    playbook: str = ""
+    preflight: str = ""
+    effort: str = "high"
+    sessions_per_task: int = 2
+    error_wait: int = 1200
+    errors_in_a_row: int = 6
+    shortest_session: int = 600
+    bg_wait_ceiling_ms: int = 28_800_000
+    unread_reset_wait: int = 1800
+    keychain: str = "claude-factory-oauth"
+    name: str = ""
+
+
+def load_config(queue: Path) -> Config:
+    path = queue / "claude4ever.toml"
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except tomllib.TOMLDecodeError as err:
+        raise QueueError(f"{path}: {err}") from None
+    defaults = {field.name: field.default for field in dataclasses.fields(Config)}
+    for key, value in raw.items():
+        if key not in defaults:
+            raise QueueError(f"{path}: unknown key {key!r}")
+        if type(value) is not type(defaults[key]):
+            raise QueueError(f"{path}: {key} must be a {type(defaults[key]).__name__}")
+    config = Config(**raw)
+    workspace = (queue / Path(config.workspace).expanduser()).resolve() if config.workspace else git_top(queue) or queue
+    playbook = (queue / Path(config.playbook).expanduser()).resolve() if config.playbook else None
+    if not workspace.is_dir():
+        raise QueueError(f"{path}: the workspace {workspace} is no folder")
+    if playbook and not playbook.is_file():
+        raise QueueError(f"{path}: the playbook {playbook} is no file")
+    return dataclasses.replace(config, workspace=str(workspace), playbook=str(playbook or ""), name=config.name or queue.name)
+
+
+def git_top(folder: Path) -> Path | None:
+    try:
+        git = subprocess.run(["git", "-C", str(folder), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    except FileNotFoundError:
+        return None
+    return Path(git.stdout.strip()) if git.returncode == 0 else None
+
+
+def keychain_token(service: str) -> str | None:
+    try:
+        security = subprocess.run(
+            ["security", "find-generic-password", "-a", os.environ.get("USER", ""), "-s", service, "-w"],
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        return None
+    return security.stdout.strip() if security.returncode == 0 else None
+
+
+def lock_holder(path: Path) -> int | None:
+    try:
+        pid = int(path.read_text())
+        os.kill(pid, 0)
+    except (FileNotFoundError, ValueError, ProcessLookupError):
+        return None
+    except PermissionError:
+        pass
+    return pid
+
+
+@contextmanager
+def lock(path: Path):
+    while True:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            break
+        except FileExistsError:
+            if pid := lock_holder(path):
+                raise QueueError(f"{path}: claude4ever {pid} works this queue") from None
+            path.unlink(missing_ok=True)
+    with os.fdopen(fd, "w") as file:
+        file.write(f"{os.getpid()}\n")
+    try:
+        yield
+    finally:
+        if lock_holder(path) == os.getpid():
+            path.unlink()
+
+
+@contextmanager
+def awake():
+    if not shutil.which("caffeinate"):
+        yield
+        return
+    caffeinate = subprocess.Popen(["caffeinate", "-is", "-w", str(os.getpid())])
+    try:
+        yield
+    finally:
+        caffeinate.terminate()
+        caffeinate.wait()
+
+
+class Factory:
+    def __init__(self, queue: Path, config: Config):
+        self.queue = queue
+        self.config = config
+        self.logs = queue / "logs"
+        self.questions = queue / "QUESTIONS.md"
+        self.stop = queue / "STOP"
+
+    def write(self, text: str):
+        print(text, flush=True)
+        with (self.logs / "run.log").open("a", encoding="utf-8") as log:
+            log.write(f"{text}\n")
+
+    def log(self, message: str):
+        self.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}")
+
+    def ask(self, kind: str, id: str, text: str):
+        with self.questions.open("a", encoding="utf-8") as questions:
+            questions.write(f"\n- [ ] **{kind}** {id}: {text}\n")
+
+    def states(self) -> dict[str, str]:
+        return {task.id: task.state for task in read_queue(self.queue)}
+
+    def stop_request(self) -> str | None:
+        try:
+            return self.stop.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return None
+
+    def work(self):
+        c = self.config
+        until = self.stop_request()
+        if until == "" or (until and self.states().get(until) not in RUNNABLE):
+            self.stop.unlink()
+        env = os.environ | {
+            "CLAUDE_EFFORT": c.effort,
+            "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": str(c.bg_wait_ceiling_ms),
+            "CLAUDE_CODE_RETRY_WATCHDOG": "1",
+        }
+        # A long-lived login from `claude setup-token`. Without it the sessions use the interactive login, which expires.
+        if c.keychain and (token := keychain_token(c.keychain)) is not None:
+            if not token.startswith("sk-ant-oat"):
+                self.log(f"the keychain item {c.keychain} holds no sk-ant-oat token; store it again")
+                return
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+        if not shutil.which("claude"):
+            self.log("claude is not on PATH")
+            return
+        if not self.questions.exists():
+            self.questions.write_text(
+                f"# {c.name} factory: what needs the human\n\n"
+                f"Items follow the rules in {UNATTENDED}. Tick an item when it is handled.\n",
+                encoding="utf-8",
+            )
+        if c.preflight and (code := subprocess.run(c.preflight, shell=True, cwd=c.workspace).returncode):
+            self.log(f"the preflight {c.preflight!r} exited {code}")
+            return
+        self.loop(env)
+
+    def loop(self, env: dict[str, str]):
+        c = self.config
+        current, sessions, errors = None, 0, 0
+        while True:
+            tasks = read_queue(self.queue)
+            until = self.stop_request()
+            if until == "":
+                self.log("STOP file found")
+                return
+            if until and until not in {task.id for task in tasks if task.state in RUNNABLE}:
+                self.log(f"STOP names {until}, which can no longer run")
+                return
+            task = next_task(tasks)
+            if task is None:
+                self.log("no task can run")
+                return
+            if task.id != current:
+                current, sessions = task.id, 0
+            if sessions >= c.sessions_per_task:
+                reason = f"{sessions} sessions ended with the task unbuilt, logs logs/{task.id}-*.jsonl"
+                block(task, reason)
+                self.ask("blocked", task.id, f"{reason}. Read the last log and the todo file, then reset Status to in progress.")
+                self.log(f"blocked {task.id}")
+                continue
+
+            n = len(list(self.logs.glob(f"{glob.escape(task.id)}-*.jsonl"))) + 1
+            self.log(f"start {task.id} session {n}")
+            started = time.monotonic()
+            code = self.session(task, n, env)
+            elapsed = int(time.monotonic() - started)
+            outcome = read_outcome(self.logs / f"{task.id}-{n}.jsonl", c.unread_reset_wait)
+            state = self.states().get(task.id)
+            self.log(f"end {task.id} session {n} after {elapsed // 60} min: exit {code}, {outcome}, status {state}")
+
+            if isinstance(outcome, Limit):
+                self.wait_for_reset(outcome)
+                continue
+            if state in RUNNABLE and (code != 0 or isinstance(outcome, Error) or elapsed < c.shortest_session):
+                errors += 1
+                if errors >= c.errors_in_a_row:
+                    self.ask(
+                        "only you",
+                        task.id,
+                        f"The factory stopped after {errors} sessions in a row ended in an error or within "
+                        f"{c.shortest_session // 60} min. Last: {outcome} after {elapsed // 60} min "
+                        f"(logs/{task.id}-{n}.jsonl and .err). Start claude4ever again when it is fixed.",
+                    )
+                    self.log(f"stopping after {errors} errors in a row")
+                    return
+                self.log(f"waiting {c.error_wait} s before the next session")
+                time.sleep(c.error_wait)
+                continue
+            errors = 0
+            sessions += 1
+
+    def session(self, task: Task, n: int, env: dict[str, str]) -> int:
+        c = self.config
+        playbook = f" and the project playbook {c.playbook}" if c.playbook else ""
+        prompt = (
+            f"Work the task {task.path} until its Status line starts with \"built\". "
+            f"Follow {UNATTENDED}{playbook}. {self.questions} is the only channel to the human."
+        )
+        if c.skill:
+            prompt = f"{c.skill} {prompt}"
+        if n > 1:
+            prompt += (
+                " An earlier factory session on this task stopped before the task was built. "
+                f"Its log is {self.logs / f'{task.id}-{n - 1}.jsonl'}."
+            )
+        argv = ["claude", "-p", prompt, "--effort", c.effort, "--permission-mode", "auto", "--permission-prompts", "none"]
+        argv += ["--name", f"{c.name}-{task.id}-{n}", "--output-format", "stream-json", "--verbose"]
+        with open(self.logs / f"{task.id}-{n}.jsonl", "w") as out, open(self.logs / f"{task.id}-{n}.err", "w") as err:
+            # Popen, not run: run kills the session when SIGTERM stops this process, and the next run adopts it.
+            session = subprocess.Popen(argv, cwd=c.workspace, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+        return session.wait()
+
+    def wait_for_reset(self, limit: Limit):
+        self.log(f"usage limit: waiting {limit.seconds // 60} min for the reset")
+        time.sleep(limit.seconds)
+
+    def report(self):
+        self.write("\n".join(list_lines(read_queue(self.queue))))
+
+    def notify(self):
+        if shutil.which("osascript"):
+            script = ["on run argv", "display notification (item 1 of argv) with title (item 2 of argv)", "end run"]
+            message = f"The queue stopped. Read {self.questions}."
+            subprocess.run(["osascript", *(arg for line in script for arg in ("-e", line)), message, f"claude4ever {self.config.name}"])
+
+
+def run(queue: Path):
+    factory = Factory(queue, load_config(queue))
+    factory.logs.mkdir(exist_ok=True)
+    previous = signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
+    try:
+        with lock(factory.logs / "run.pid"), awake():
+            try:
+                factory.work()
+                factory.report()
+            except QueueError as err:
+                factory.log(str(err))
+            factory.notify()
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def queue_folder(arg: str | None) -> Path:
     folder = Path(arg or ".").resolve()
     if not folder.is_dir():
@@ -175,6 +458,8 @@ def main(argv: list[str]) -> int:
     command, *args = argv or [""]
     try:
         match command, args:
+            case "run", [] | [_]:
+                run(queue_folder(*args or [None]))
             case "list", [] | [_]:
                 for line in list_lines(read_queue(queue_folder(*args or [None]))):
                     print(line)
