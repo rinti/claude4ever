@@ -315,6 +315,8 @@ class Factory:
         self.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}")
 
     def ask(self, kind: str, id: str, text: str):
+        # Obsidian reads a bare <tag> as HTML that never closes and shows the rest of the file as source.
+        text = "".join(part if i % 2 else part.replace("<", "&lt;") for i, part in enumerate(re.split(r"(`[^`]*`)", text)))
         with self.questions.open("a", encoding="utf-8") as questions:
             questions.write(f"\n- [ ] **{kind}** {id}: {text}\n")
 

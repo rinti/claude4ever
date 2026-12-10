@@ -71,6 +71,12 @@ class RunTest(unittest.TestCase):
         self.assertIn("\n- [ ] **only you** 01: The factory stopped after 3 sessions in a row", rig.questions())
         self.assertIn("stopping after 3 errors in a row", rig.run_log())
 
+    def test_an_item_shows_a_tag_in_the_error_as_text_in_obsidian(self):
+        rig = Rig(self, {"01-a.md": task()}, {"01": [{"result": failed("API Error: 502 <html> Bad Gateway")}]}, {"errors_in_a_row": 1})
+        rig.run()
+        self.assertIn("API Error: 502 &lt;html> Bad Gateway", rig.questions())
+        self.assertNotIn("<html>", rig.questions())
+
     def test_what_counts_as_an_error(self):
         cases = {
             "a non-zero exit": ({"result": ok(), "exit": 1}, 0),

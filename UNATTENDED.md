@@ -10,6 +10,9 @@ You run in the claude4ever factory. Nobody reads this chat, and nobody answers u
 - When that file exists, an earlier session stopped before the task was built. Read the file and the session log that the prompt names. Continue from the first open step.
 - Never use AskUserQuestion. Never push, never post to an outside service, and never end a turn to wait for a reply.
 - Tell each subagent to wait for long runs in the foreground, and never to end its turn while background work runs. Nothing wakes a subagent after its turn ends.
+- The human reads your Markdown in Obsidian. A placeholder such as `<time>` written in plain text becomes an HTML tag that never closes, and the rest of the file then shows as source. Put it in backticks, or write `&lt;time>`.
+- Obsidian renders no Markdown inside `<details>`. Inside it, put text in `<pre>` with `&`, `<` and `>` escaped, not in a code block.
+- When you save text read from a web page, read it with `innerText`. `textContent` joins headings, paragraphs and list items with nothing between them.
 
 ## QUESTIONS.md
 
