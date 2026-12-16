@@ -6,24 +6,31 @@ usage:
   claude4ever start [<queue>]        work it in the background, output in <queue>/logs/nohup.out
   claude4ever list [<queue>]         each task's id, state and the ids it still waits on
   claude4ever stop [<queue>] [<id>]  stop before the next session, or once task <id> can no longer run
+  claude4ever dashboard [<queue>] [--port N]
+                                     a read-only web page on 127.0.0.1 with the tasks and the live log
 
 <queue> is the folder of task files, by default the current directory.
 """
 
 import dataclasses
 import glob
+import html
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import tomllib
+import urllib.parse
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -110,13 +117,16 @@ def next_task(tasks: list[Task]) -> Task | None:
     return next((task for task in tasks if task.state in RUNNABLE and not waits_on(task, states)), None)
 
 
-def list_lines(tasks: list[Task]) -> list[str]:
+def waiting(tasks: list[Task]) -> list[tuple[Task, list[str]]]:
     states = {task.id: task.state for task in tasks}
-    lines = []
-    for task in tasks:
-        waits = waits_on(task, states) if task.state in RUNNABLE else []
-        lines.append(f"{task.id:4} {task.state:12} {'waits on ' + ', '.join(waits) if waits else ''}".rstrip())
-    return lines
+    return [(task, waits_on(task, states) if task.state in RUNNABLE else []) for task in tasks]
+
+
+def list_lines(tasks: list[Task]) -> list[str]:
+    return [
+        f"{task.id:4} {task.state:12} {'waits on ' + ', '.join(waits) if waits else ''}".rstrip()
+        for task, waits in waiting(tasks)
+    ]
 
 
 @dataclass(frozen=True)
@@ -498,6 +508,490 @@ def stop(queue: Path, id: str = ""):
     (queue / "STOP").write_text(id, encoding="utf-8")
 
 
+# The dashboard: a read-only page on 127.0.0.1 for one queue. A URL names a task by its id and the
+# session log by its role, never by a path, so no URL reaches a file the queue does not already know.
+
+DASHBOARD_PORT = 8484
+LOG_TAIL = 300
+RUN_TAIL = 50
+POLL_SECONDS = 0.5
+KEEPALIVE_SECONDS = 15
+FIRST_HEADING = re.compile(r"^#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$", re.M)
+OPEN_ITEM = re.compile(r"^(?:[-*+]|#{1,6})[ \t]+\[ \]", re.M)
+SESSION_LINE = re.compile(r"^(\S+ \S+) (start|end) (\S+) session ([0-9]+)\b")
+SESSION_LOG = re.compile(r"(.+)-([0-9]+)")
+
+# Markdown, as far as the queue's files use it. The block patterns run on escaped text, so a quote is "&gt;".
+MD_FENCE = re.compile(r"^( {0,3})(`{3,}|~{3,})")
+MD_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
+MD_RULE = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
+MD_QUOTE = re.compile(r"^ {0,3}&gt; ?")
+MD_ITEM = re.compile(r"^( {0,3})([-*+]|[0-9]{1,9}[.)])(?: +|$)")
+MD_TASK = re.compile(r"^\[([ xX])\](?:[ \t]+|$)")
+MD_DELIMITER = re.compile(r"^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$")
+MD_CODE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.S)
+MD_ESCAPE = re.compile(r"\\([!#$%'()*+,\-./:;=?@\[\]^_`{|}~\\])")
+MD_LINK = re.compile(r"\[([^\]\n]+)\]\(([^()\s]+)\)")
+MD_STRONG = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*|(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)", re.S)
+MD_EM = re.compile(r"\*(?=[^\s*])(.+?)(?<=[^\s*])\*|(?<!\w)_(?=\S)(.+?)(?<=\S)_(?!\w)", re.S)
+MD_ENTITY = re.compile(r"&amp;(#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")
+MD_SLOT = re.compile(r"\x00([0-9]+)\x00")
+LINK_SCHEMES = {"http", "https", "mailto"}
+
+
+def markdown(text: str) -> str:
+    source = html.escape(text.replace("\x00", ""), quote=False).replace('"', "&quot;")
+    return md_blocks(source.expandtabs(4).splitlines())
+
+
+def md_blocks(lines: list[str], tight: bool = False) -> str:
+    out, i = [], 0
+    while i < len(lines):
+        line = lines[i]
+        if not line.strip():
+            i += 1
+        elif fence := MD_FENCE.match(line):
+            indent, mark = len(fence[1]), fence[2]
+            close = re.compile(rf"^ {{0,3}}{re.escape(mark[0])}{{{len(mark)},}}[ \t]*$")
+            body, i = [], i + 1
+            while i < len(lines) and not close.match(lines[i]):
+                body.append(re.sub(rf"^ {{0,{indent}}}", "", lines[i]))
+                i += 1
+            out.append("<pre><code>" + "".join(f"{row}\n" for row in body) + "</code></pre>")
+            i += 1
+        elif heading := MD_HEADING.match(line):
+            level = len(heading[1])
+            out.append(f"<h{level}>{md_inline(heading[2] or '')}</h{level}>")
+            i += 1
+        elif MD_RULE.match(line):
+            out.append("<hr>")
+            i += 1
+        elif MD_QUOTE.match(line):
+            quoted = []
+            while i < len(lines) and MD_QUOTE.match(lines[i]):
+                quoted.append(MD_QUOTE.sub("", lines[i], count=1))
+                i += 1
+            out.append(f"<blockquote>{md_blocks(quoted)}</blockquote>")
+        elif header := md_table_header(lines, i):
+            table, i = md_table(lines, i, header)
+            out.append(table)
+        elif MD_ITEM.match(line):
+            items, i = md_list(lines, i)
+            out.append(items)
+        else:
+            paragraph, i = [line.strip()], i + 1
+            while i < len(lines) and lines[i].strip() and not md_starts_block(lines, i):
+                paragraph.append(lines[i].strip())
+                i += 1
+            text = md_inline("\n".join(paragraph))
+            out.append(text if tight else f"<p>{text}</p>")
+    return "\n".join(out)
+
+
+def md_starts_block(lines: list[str], i: int) -> bool:
+    line = lines[i]
+    # A list interrupts a paragraph only with a bullet or the number 1, and only with text after the marker.
+    item = MD_ITEM.match(line)
+    return bool(
+        MD_FENCE.match(line)
+        or MD_HEADING.match(line)
+        or MD_RULE.match(line)
+        or MD_QUOTE.match(line)
+        or (item and item[2][:-1] in ("", "1") and line[item.end() :].strip())
+        or md_table_header(lines, i)
+    )
+
+
+def md_cells(line: str) -> list[str]:
+    line = line.strip().removeprefix("|")
+    if line.endswith("|") and not line.endswith("\\|"):
+        line = line[:-1]
+    # GFM: \| is a pipe inside a cell, inside a code span too.
+    return [cell.strip().replace("\\|", "|") for cell in re.split(r"(?<!\\)\|", line)]
+
+
+def md_table_header(lines: list[str], i: int) -> list[str] | None:
+    if i + 1 >= len(lines) or "|" not in lines[i] or not MD_DELIMITER.match(lines[i + 1]):
+        return None
+    header = md_cells(lines[i])
+    return header if len(header) == len(md_cells(lines[i + 1])) else None
+
+
+def md_table(lines: list[str], i: int, header: list[str]) -> tuple[str, int]:
+    aligns = []
+    for cell in md_cells(lines[i + 1]):
+        side = {(True, True): "center", (True, False): "start", (False, True): "end"}.get((cell[0] == ":", cell[-1] == ":"))
+        aligns.append(f' style="text-align:{side}"' if side else "")
+
+    def row(cells: list[str], tag: str) -> str:
+        cells = (cells + [""] * len(aligns))[: len(aligns)]
+        return "<tr>" + "".join(f"<{tag}{align}>{md_inline(cell)}</{tag}>" for cell, align in zip(cells, aligns)) + "</tr>"
+
+    rows, i = [], i + 2
+    while i < len(lines) and lines[i].strip() and not md_starts_block(lines, i):
+        rows.append(row(md_cells(lines[i]), "td"))
+        i += 1
+    body = f"<tbody>{''.join(rows)}</tbody>" if rows else ""
+    return f'<div class="table"><table><thead>{row(header, "th")}</thead>{body}</table></div>', i
+
+
+def md_list(lines: list[str], i: int) -> tuple[str, int]:
+    first = MD_ITEM.match(lines[i])
+    kind = first[2][-1]
+    items, loose = [], False
+    while i < len(lines) and (item := MD_ITEM.match(lines[i])) and item[2][-1] == kind and not MD_RULE.match(lines[i]):
+        marker = len(item[1]) + len(item[2])
+        spaces = item.end() - marker
+        column = marker + (spaces if 1 <= spaces <= 4 else 1)
+        body, i = [lines[i][item.end() :]], i + 1
+        while i < len(lines):
+            line = lines[i]
+            if not line.strip():
+                body.append("")
+            elif len(line) - len(line.lstrip(" ")) >= column:
+                body.append(line[column:])
+            elif body[-1].strip() and not MD_ITEM.match(line) and not md_starts_block(lines, i):
+                body.append(line)  # a lazy continuation of the item's last paragraph
+            else:
+                break
+            i += 1
+        while len(body) > 1 and not body[-1].strip():
+            body.pop()
+            loose |= i < len(lines) and bool(next_item := MD_ITEM.match(lines[i])) and next_item[2][-1] == kind
+        loose |= any(not row.strip() for row in body[1:])
+        items.append(body)
+
+    parts = []
+    for body in items:
+        inner = md_blocks(body, tight=not loose)
+        if task := MD_TASK.match(body[0]):
+            # The box replaces the "[x]" text that starts the first paragraph, so "- [x] 1. Read" stays one line.
+            box = f'<input type="checkbox" disabled{" checked" if task[1] != " " else ""}>'
+            lead = "<p>" if inner.startswith("<p>") else ""
+            inner = f"{lead}{box} {inner[len(lead) + task.end() :]}"
+        parts.append(f'<li class="task">{inner}</li>' if task else f"<li>{inner}</li>")
+    tag = "ul" if kind in "-*+" else "ol"
+    start = "" if tag == "ul" or int(first[2][:-1]) == 1 else f' start="{int(first[2][:-1])}"'
+    return f"<{tag}{start}>{''.join(parts)}</{tag}>", i
+
+
+def md_inline(text: str) -> str:
+    slots = []
+
+    def slot(markup: str) -> str:
+        slots.append(markup)
+        return f"\x00{len(slots) - 1}\x00"
+
+    def code(found: re.Match) -> str:
+        body = found[2].replace("\n", " ")
+        if body.startswith(" ") and body.endswith(" ") and body.strip():
+            body = body[1:-1]
+        return slot(f"<code>{body}</code>")
+
+    def link(found: re.Match) -> str:
+        scheme = re.match(r"([A-Za-z][A-Za-z0-9+.-]*):", re.sub(r"[\x00-\x20]", "", found[2]))
+        if scheme and scheme[1].lower() not in LINK_SCHEMES:
+            return found[0]
+        return slot(f'<a href="{found[2]}">{md_emphasis(found[1])}</a>')
+
+    text = MD_CODE.sub(code, text)
+    text = MD_ESCAPE.sub(lambda found: slot(found[1]), text)
+    text = md_emphasis(MD_LINK.sub(link, text))
+    while MD_SLOT.search(text):
+        text = MD_SLOT.sub(lambda found: slots[int(found[1])], text)
+    return text
+
+
+def md_emphasis(text: str) -> str:
+    text = MD_STRONG.sub(lambda found: f"<strong>{found[1] or found[2]}</strong>", text)
+    text = MD_EM.sub(lambda found: f"<em>{found[1] or found[2]}</em>", text)
+    # The source was escaped whole; an entity such as &lt; that the file wrote on purpose shows as its character.
+    return MD_ENTITY.sub(r"&\1;", text)
+
+
+def log_entries(line: str) -> list[str]:
+    """What `jq -r 'select(.type=="assistant") | .message.content[]? | ...'` prints for one stream-json line."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return []
+    message = event.get("message") if isinstance(event, dict) and event.get("type") == "assistant" else None
+    content = message.get("content") if isinstance(message, dict) else None
+    entries = []
+    for item in content if isinstance(content, list) else []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "tool_use":
+            args = item.get("input") if isinstance(item.get("input"), dict) else {}
+            # jq's `a // b` skips only null and false.
+            detail = next((v for v in (args.get("description"), args.get("file_path")) if v is not None and v is not False), "")
+            entries.append(f"  {jq_string(item.get('name'))}: {jq_string(detail)}")
+        elif item.get("type") == "text":
+            entries.append(f"> {jq_string(item.get('text'))}")
+    return entries
+
+
+def jq_string(value) -> str:
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def formatted(lines: list[str]) -> list[str]:
+    return [entry for line in lines for entry in log_entries(line)]
+
+
+def tail(path: Path, count: int) -> tuple[list[str], int]:
+    """The last count whole lines of path, and the offset just after them."""
+    try:
+        file = path.open("rb")
+    except FileNotFoundError:
+        return [], 0
+    with file:
+        start = file.seek(0, os.SEEK_END)
+        chunks, newlines = [], 0
+        while start > 0 and newlines <= count:
+            step = min(1 << 16, start)
+            start -= step
+            file.seek(start)
+            chunks.append(file.read(step))
+            newlines += chunks[-1].count(b"\n")
+    data = b"".join(reversed(chunks))
+    whole = data.rfind(b"\n") + 1
+    lines = data[:whole].split(b"\n")[:-1][-count:] if count else []
+    return [line.decode("utf-8", "replace") for line in lines], start + whole
+
+
+class Follow:
+    """Reads the whole lines appended to a file since the last read."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.offset = 0
+
+    def tail(self, count: int) -> list[str]:
+        lines, self.offset = tail(self.path, count)
+        return lines
+
+    def read(self) -> list[str]:
+        try:
+            with self.path.open("rb") as file:
+                if file.seek(0, os.SEEK_END) < self.offset:
+                    self.offset = 0
+                file.seek(self.offset)
+                data = file.read()
+        except FileNotFoundError:
+            return []
+        whole = data.rfind(b"\n") + 1
+        self.offset += whole
+        return [line.decode("utf-8", "replace") for line in data[:whole].split(b"\n")[:-1]]
+
+
+@dataclass(frozen=True)
+class Session:
+    log: Path
+    started: str | None
+    ended: bool
+
+
+def current_session(logs: Path) -> Session | None:
+    """The session run.log started last, else the one whose jsonl changed last."""
+    started, ended = None, set()
+    for line in tail(logs / "run.log", 2000)[0]:
+        if found := SESSION_LINE.match(line):
+            at, kind, id, n = found.groups()
+            if kind == "start":
+                started = (f"{id}-{n}.jsonl", at)
+            else:
+                ended.add(f"{id}-{n}.jsonl")
+    if started and (logs / started[0]).is_file():
+        return Session(logs / started[0], started[1], started[0] in ended)
+    newest = max(logs.glob("*.jsonl"), key=lambda path: path.stat().st_mtime, default=None)
+    return Session(newest, None, newest.name in ended) if newest else None
+
+
+def todo_file(task: Task) -> Path:
+    return task.path.with_name(f"{task.path.stem}.todo.md")
+
+
+def modified(path: Path) -> float:
+    return path.stat().st_mtime if path.exists() else 0
+
+
+def task_entry(task: Task, waits: list[str]) -> dict:
+    text = task.path.read_text(encoding="utf-8")
+    heading, status = FIRST_HEADING.search(text), STATUS.search(text)
+    return {
+        "id": task.id,
+        "file": task.path.name,
+        "title": heading[1] if heading else task.path.stem,
+        "status": status[1] if status else "",
+        "state": task.state,
+        "waits": waits,
+        "todo": todo_file(task).is_file(),
+        "modified": max(modified(task.path), modified(todo_file(task))),
+    }
+
+
+def dashboard_state(queue: Path) -> dict:
+    logs = queue / "logs"
+    try:
+        tasks, error = [task_entry(task, waits) for task, waits in waiting(read_queue(queue))], None
+    except (QueueError, OSError, ValueError) as err:  # a session may be halfway through writing a task file
+        tasks, error = [], str(err)
+    pid = lock_holder(logs / "run.pid")
+    session = current_session(logs)
+    numbered = SESSION_LOG.fullmatch(session.log.stem) if session else None
+    questions = queue / "QUESTIONS.md"
+    return {
+        "queue": str(queue),
+        "error": error,
+        "run": pid,
+        "session": {
+            "log": session.log.name,
+            "task": numbered[1] if numbered else session.log.stem,
+            "n": int(numbered[2]) if numbered else None,
+            "started": session.started,
+            "running": pid is not None and not session.ended,
+        }
+        if session
+        else None,
+        "questions": {
+            "open": len(OPEN_ITEM.findall(questions.read_text(encoding="utf-8", errors="replace"))),
+            "modified": modified(questions),
+        }
+        if questions.is_file()
+        else None,
+        "tasks": tasks,
+    }
+
+
+def document(path: Path) -> str:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return f'<p class="file">{html.escape(path.name)}</p>\n<article class="prose">{markdown(text)}</article>'
+
+
+def task_page(queue: Path, id: str) -> str | None:
+    task = next((task for task in read_queue(queue) if task.id == id), None)
+    if task is None:
+        return None
+    return "\n".join(document(path) for path in (task.path, todo_file(task)) if path.is_file())
+
+
+def questions_page(queue: Path) -> str:
+    questions = queue / "QUESTIONS.md"
+    return document(questions) if questions.is_file() else '<p class="empty">This queue has no QUESTIONS.md yet.</p>'
+
+
+class Dashboard(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, queue: Path, port: int):
+        super().__init__(("127.0.0.1", port), DashboardHandler)
+        self.queue = queue
+        self.closing = threading.Event()
+        # A page on another site can point its own host name at 127.0.0.1; the Host header still names that site.
+        self.hosts = {f"127.0.0.1:{self.server_port}", f"localhost:{self.server_port}"}
+        self.url = f"http://127.0.0.1:{self.server_port}/"
+
+    def shutdown(self):
+        self.closing.set()
+        super().shutdown()
+
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    server: Dashboard
+
+    def do_GET(self):
+        queue = self.server.queue
+        path = urllib.parse.urlsplit(self.path).path
+        try:
+            if self.headers.get("Host") not in self.server.hosts:
+                self.reply(403, "text/plain", "The dashboard answers only to 127.0.0.1 and localhost.")
+            elif path == "/":
+                nonce = secrets.token_urlsafe(16)
+                self.reply(200, "text/html", DASHBOARD_PAGE.replace("{nonce}", nonce), nonce)
+            elif path == "/state":
+                self.reply(200, "application/json", json.dumps(dashboard_state(queue)))
+            elif path == "/questions":
+                self.reply(200, "text/html", questions_page(queue))
+            elif path == "/log":
+                self.stream(queue / "logs")
+            elif path.startswith("/task/") and (page := task_page(queue, urllib.parse.unquote(path[6:]))) is not None:
+                self.reply(200, "text/html", page)
+            else:
+                self.reply(404, "text/plain", "Not found.")
+        except (QueueError, OSError, ValueError) as err:
+            self.reply(500, "text/plain", str(err))
+
+    def reply(self, code: int, kind: str, body: str, nonce: str = ""):
+        data = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", f"{kind}; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        if nonce:
+            self.send_header(
+                "Content-Security-Policy",
+                f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'",
+            )
+        self.end_headers()
+        self.wfile.write(data)
+
+    def stream(self, logs: Path):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        run = Follow(logs / "run.log")
+        self.sent = time.monotonic()
+        try:
+            self.event("run", {"reset": True, "lines": run.tail(RUN_TAIL)})
+            session = self.open_session(current_session(logs))
+            while not self.server.closing.wait(POLL_SECONDS):
+                latest = current_session(logs)
+                if (latest and latest.log) != (session and session.path):
+                    session = self.open_session(latest)
+                elif session and (lines := formatted(session.read())):
+                    self.event("log", {"file": session.path.name, "reset": False, "lines": lines})
+                if lines := run.read():
+                    self.event("run", {"reset": False, "lines": lines})
+                if time.monotonic() - self.sent > KEEPALIVE_SECONDS:
+                    self.send_raw(b": keepalive\n\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def open_session(self, latest: Session | None) -> Follow | None:
+        session = Follow(latest.log) if latest else None
+        lines = formatted(session.tail(LOG_TAIL)) if session else []
+        self.event("log", {"file": session and session.path.name, "reset": True, "lines": lines})
+        return session
+
+    def event(self, name: str, data: dict):
+        self.send_raw(f"event: {name}\ndata: {json.dumps(data)}\n\n".encode())
+
+    def send_raw(self, data: bytes):
+        self.wfile.write(data)
+        self.wfile.flush()
+        self.sent = time.monotonic()
+
+    def log_message(self, format, *args):
+        pass
+
+
+def dashboard(queue: Path, port: int = DASHBOARD_PORT):
+    try:
+        server = Dashboard(queue, port)
+    except OSError as err:
+        raise QueueError(f"127.0.0.1:{port}: {err.strerror}. Pass --port N, or --port 0 for any free port") from None
+    print(f"{server.url}  shows {queue}. Ctrl-C stops it.", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.closing.set()
+        server.server_close()
+
+
 def queue_folder(arg: str = ".") -> Path:
     folder = Path(arg).resolve()
     if not folder.is_dir():
@@ -520,6 +1014,12 @@ def main(argv: list[str]) -> int:
                 stop(queue_folder(), id)
             case "stop", [] | [_] | [_, _]:
                 stop(queue_folder(*args[:1]), *args[1:])
+            case "dashboard", [] | [_] if not any(arg.startswith("-") for arg in args):
+                dashboard(queue_folder(*args))
+            case "dashboard", ["--port", port, *queue] | [*queue, "--port", port] if (
+                len(queue) <= 1 and port.isdigit() and int(port) < 65536
+            ):
+                dashboard(queue_folder(*queue), int(port))
             case _:
                 print(__doc__.strip(), file=sys.stderr)
                 return 2
@@ -527,6 +1027,400 @@ def main(argv: list[str]) -> int:
         print(f"claude4ever: {err}", file=sys.stderr)
         return 1
     return 0
+
+
+DASHBOARD_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>claude4ever</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; min-width: 0; }
+[hidden] { display: none !important; }
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(oklch(99% 0 none), oklch(18% 0 none));
+  --panel: light-dark(oklch(96.5% 0 none), oklch(22% 0 none));
+  --fg: light-dark(oklch(24% 0 none), oklch(91% 0 none));
+  --muted: light-dark(oklch(50% 0 none), oklch(69% 0 none));
+  --line: light-dark(oklch(89% 0 none), oklch(33% 0 none));
+  --accent: light-dark(oklch(50% 0.14 255), oklch(77% 0.11 255));
+  --tint: color-mix(in oklch, var(--fg) 6%, transparent);
+  --press: color-mix(in oklch, var(--fg) 11%, transparent);
+  --done: light-dark(oklch(50% 0.12 150), oklch(78% 0.13 150));
+  --built: light-dark(oklch(50% 0.12 230), oklch(78% 0.10 230));
+  --blocked: light-dark(oklch(53% 0.18 27), oklch(74% 0.15 27));
+  --progress: light-dark(oklch(55% 0.13 70), oklch(82% 0.13 80));
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.5;
+  background: var(--bg);
+  color: var(--fg);
+  text-wrap: pretty;
+  overflow-wrap: break-word;
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+body {
+  margin: 0;
+  block-size: 100dvh;
+  display: grid;
+  grid-template-columns: minmax(17rem, 25rem) minmax(0, 1fr);
+}
+nav, main { overflow-y: auto; overscroll-behavior: contain; }
+nav { background: var(--panel); border-inline-end: 1px solid var(--line); font-size: 0.875rem; }
+main { display: flex; flex-direction: column; }
+@media (width < 48rem) {
+  body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 45dvh) minmax(0, 1fr); }
+  nav { border-inline-end: 0; border-block-end: 1px solid var(--line); }
+}
+a { color: var(--accent); text-underline-offset: 0.15em; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+h1, h2, h3, h4 { text-wrap: balance; }
+
+.overview { display: flex; flex-direction: column; gap: 0.6rem; padding-block: 1rem 0.75rem; padding-inline: 1rem; border-block-end: 1px solid var(--line); }
+.overview h1 { margin: 0; font-size: 1.05rem; line-height: 1.3; }
+.overview p { margin: 0; }
+.path { color: var(--muted); font-family: var(--mono); font-size: 0.75rem; font-weight: normal; overflow-wrap: anywhere; }
+.facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.2rem 0.75rem; margin: 0; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; }
+.started { display: block; white-space: nowrap; }
+.views { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.views a {
+  display: inline-flex; align-items: baseline; gap: 0.4em;
+  padding-block: 0.25rem; padding-inline: 0.65rem;
+  border: 1px solid var(--line); border-radius: 0.45rem;
+  color: inherit; text-decoration: none;
+}
+.views a[aria-current] { border-color: var(--accent); background: color-mix(in oklch, var(--accent) 12%, transparent); }
+.count { font-variant-numeric: tabular-nums; color: var(--muted); }
+.count[data-open] { color: var(--blocked); font-weight: 600; }
+.error { margin: 0; padding-block: 0.6rem; padding-inline: 1rem; color: var(--blocked); background: color-mix(in oklch, var(--blocked) 10%, transparent); }
+
+.tasks { list-style: none; margin: 0; padding: 0.5rem; display: flex; flex-direction: column; gap: 2px; }
+.tasks a {
+  display: grid;
+  grid-template-columns: 2.6rem minmax(0, 1fr) auto;
+  gap: 0.1rem 0.5rem;
+  padding-block: 0.45rem; padding-inline: 0.5rem;
+  border-radius: 0.45rem;
+  color: inherit; text-decoration: none;
+}
+.tasks a[aria-current] { background: color-mix(in oklch, var(--accent) 14%, transparent); }
+.tasks .id { font-family: var(--mono); font-size: 0.8rem; color: var(--muted); padding-block-start: 0.1em; }
+.tasks .title { font-weight: 600; }
+.tasks .status, .tasks .waits { grid-column: 2 / -1; color: var(--muted); font-size: 0.8rem; }
+.tasks .status { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: clip; }
+.state {
+  --c: var(--muted);
+  align-self: start;
+  padding-inline: 0.5em; border-radius: 1em;
+  font-size: 0.75rem; white-space: nowrap;
+  color: var(--c); background: color-mix(in oklch, var(--c) 14%, transparent);
+}
+.state[data-state="done"] { --c: var(--done); }
+.state[data-state="built"], .state[data-state="running"] { --c: var(--built); }
+.state[data-state="blocked"] { --c: var(--blocked); }
+.state[data-state="in progress"] { --c: var(--progress); }
+@media (hover: hover) and (pointer: fine) {
+  .tasks a:hover, .views a:hover { background: var(--tint); }
+}
+.tasks a:active, .views a:active { background: var(--press); }
+
+.log-view { flex: 1; min-block-size: 0; display: flex; flex-direction: column; gap: 0.5rem; padding-block: 1rem; padding-inline: clamp(1rem, 0.5rem + 1.5vw, 2rem); }
+.log-view h2 { flex: none; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.6rem; margin: 0; font-size: 0.95rem; }
+.live { color: var(--muted); font-size: 0.75rem; font-weight: normal; }
+.live[data-on="yes"] { color: var(--done); }
+.log {
+  flex: 1; min-block-size: 6rem;
+  overflow-y: auto; overscroll-behavior: contain;
+  padding-block: 0.6rem; padding-inline: 0.9rem;
+  border: 1px solid var(--line); border-radius: 0.5rem; background: var(--panel);
+  font-family: var(--mono); font-size: 0.8rem; line-height: 1.5;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.log.run { flex: none; block-size: 11rem; }
+.log .tool { color: var(--muted); }
+.log .say + .tool, .log .tool + .say { margin-block-start: 0.3em; }
+.log:empty::before { content: attr(data-empty); color: var(--muted); }
+
+.doc {
+  --gutter: clamp(1rem, 0.5rem + 2vw, 2.5rem);
+  --content: 50rem;
+  --breakout: 72rem;
+  display: grid;
+  grid-template-columns:
+    [full-width-start] minmax(var(--gutter), 1fr)
+    [breakout-start] minmax(0, calc((var(--breakout) - var(--content)) / 2))
+    [content-start] min(100% - var(--gutter) * 2, var(--content)) [content-end]
+    minmax(0, calc((var(--breakout) - var(--content)) / 2)) [breakout-end]
+    minmax(var(--gutter), 1fr) [full-width-end];
+  align-content: start;
+  padding-block: 1.25rem 4rem;
+}
+:is(.doc, .prose) > * { grid-column: content; }
+.doc > .prose { grid-column: full-width; display: grid; grid-template-columns: inherit; }
+.prose > :is(.table, pre) { grid-column: breakout; }
+.doc > .file { margin: 0; color: var(--muted); font-family: var(--mono); font-size: 0.8rem; }
+.doc > .file:not(:first-child) { margin-block-start: 3rem; padding-block-start: 1rem; border-block-start: 1px solid var(--line); }
+.doc > .file + .prose { margin-block-start: 0.5rem; }
+.empty { color: var(--muted); }
+
+.prose > *, .prose li > *, blockquote > * { margin-block: 0; }
+.prose > * + * { margin-block-start: var(--flow, 0.9em); }
+.prose li > * + *, blockquote > * + * { margin-block-start: 0.5em; }
+.prose > :is(h1, h2, h3, h4) { --flow: 1.8em; line-height: 1.25; }
+.prose > :is(h1, h2, h3, h4) + * { --flow: 0.6em; }
+.prose h1 { font-size: 1.6rem; }
+.prose h2 { font-size: 1.3rem; }
+.prose h3 { font-size: 1.1rem; }
+.prose h4 { font-size: 1rem; }
+.prose :is(ul, ol) { padding-inline-start: 1.5em; }
+.prose li + li { margin-block-start: 0.3em; }
+.prose li.task { list-style: none; }
+.prose li.task input { margin-block: 0; margin-inline: -1.4em 0.3em; vertical-align: -0.1em; }
+.prose hr { border: 0; border-block-start: 1px solid var(--line); }
+blockquote { margin-inline: 0; padding-inline-start: 1em; border-inline-start: 3px solid var(--line); color: var(--muted); }
+code { font-family: var(--mono); font-size: 0.875em; padding-inline: 0.3em; border-radius: 0.3em; background: var(--tint); }
+pre {
+  overflow-x: auto;
+  padding-block: 0.75rem; padding-inline: 1rem;
+  border: 1px solid var(--line); border-radius: 0.5rem; background: var(--panel);
+  font-size: 0.85rem; line-height: 1.45;
+}
+pre code { padding: 0; background: none; font-size: inherit; }
+.table { overflow-x: auto; }
+table { inline-size: 100%; border-collapse: collapse; font-size: 0.875rem; }
+th, td { padding-block: 0.4em; padding-inline: 0.6em; border: 1px solid var(--line); text-align: start; vertical-align: top; }
+:is(th, td) code { overflow-wrap: anywhere; }
+th { background: var(--panel); font-weight: 600; }
+</style>
+</head>
+<body>
+<nav aria-label="Queue">
+  <header class="overview">
+    <h1 id="queue-name">claude4ever</h1>
+    <p id="queue-path" class="path"></p>
+    <dl class="facts">
+      <dt>Run</dt><dd id="run"></dd>
+      <dt>Session</dt><dd id="session"></dd>
+    </dl>
+    <p class="views">
+      <a id="link-log" href="#/log">Live log</a>
+      <a id="link-questions" href="#/questions">Questions <span id="open-count" class="count"></span></a>
+    </p>
+  </header>
+  <p id="error" class="error" hidden></p>
+  <ol id="tasks" class="tasks"></ol>
+</nav>
+<main id="main">
+  <section id="view-log" class="log-view" aria-label="Live log">
+    <h2>Session log <span id="log-file" class="path"></span> <span id="live" class="live">connecting</span></h2>
+    <div id="log" class="log" role="log" tabindex="0" data-empty="No session log yet."></div>
+    <h2>run.log</h2>
+    <div id="runlog" class="log run" role="log" tabindex="0" data-empty="No run.log yet."></div>
+  </section>
+  <section id="view-doc" hidden><div id="doc" class="doc"></div></section>
+</main>
+<script nonce="{nonce}">
+const $ = (id) => document.getElementById(id);
+const MAX_LOG_LINES = 5000;
+let state = null;
+let shownTasks = "";
+let shownDoc = { url: null, stamp: null };
+let docRequest = 0;
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function badge(text, key = text) {
+  const node = el("span", "state", text);
+  node.dataset.state = key;
+  return node;
+}
+
+function route() {
+  const [view, ...rest] = location.hash.replace(/^#\\/?/, "").split("/");
+  if (view === "task") return { view, id: decodeURIComponent(rest.join("/")) };
+  return { view: view === "questions" ? view : "log" };
+}
+
+function docTarget(r) {
+  if (r.view === "task") {
+    const task = state?.tasks.find((t) => t.id === r.id);
+    return { url: "/task/" + encodeURIComponent(r.id), stamp: task?.modified ?? null };
+  }
+  if (r.view === "questions") return { url: "/questions", stamp: state?.questions?.modified ?? null };
+  return null;
+}
+
+async function loadDoc(target) {
+  const request = ++docRequest;
+  const moved = target.url !== shownDoc.url;
+  shownDoc = target;
+  let markup;
+  try {
+    const response = await fetch(target.url, { cache: "no-store" });
+    markup = response.ok ? await response.text()
+      : `<p class="empty">${response.status === 404 ? "No task in this queue has this id." : "The dashboard could not read this file."}</p>`;
+  } catch {
+    markup = '<p class="empty">The dashboard does not answer.</p>';
+    shownDoc = { url: target.url, stamp: null };
+  }
+  if (request !== docRequest) return;
+  $("doc").innerHTML = markup;
+  if (moved) $("main").scrollTop = 0;
+}
+
+function markCurrent() {
+  const r = route();
+  const here = r.view === "task" ? "#/task/" + encodeURIComponent(r.id) : "#/" + r.view;
+  for (const a of document.querySelectorAll("nav a")) {
+    if (a.getAttribute("href") === here) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  }
+}
+
+function showView() {
+  const r = route();
+  $("view-log").hidden = r.view !== "log";
+  $("view-doc").hidden = r.view === "log";
+  markCurrent();
+  if (r.view === "log") {
+    shownDoc = { url: null, stamp: null };
+    stick($("log"));
+    stick($("runlog"));
+  } else {
+    loadDoc(docTarget(r));
+  }
+}
+
+function shortTitle(task) {
+  const lead = task.title.match(/^(\\S+?)[.:]?\\s+/);
+  return lead && lead[1] === task.id ? task.title.slice(lead[0].length) : task.title;
+}
+
+function taskItem(task) {
+  const link = el("a");
+  link.href = "#/task/" + encodeURIComponent(task.id);
+  link.append(el("span", "id", task.id), el("span", "title", shortTitle(task)), badge(task.state));
+  if (task.status.replace(/[.\\s]+$/, "") !== task.state) {
+    const status = el("span", "status", task.status);
+    status.title = task.status;
+    link.append(status);
+  }
+  if (task.waits.length) link.append(el("span", "waits", "waits on " + task.waits.join(", ")));
+  const item = el("li");
+  item.append(link);
+  return item;
+}
+
+function render(next) {
+  state = next;
+  const name = state.queue.split("/").pop();
+  $("queue-name").textContent = name;
+  $("queue-path").textContent = state.queue;
+  document.title = name + " - claude4ever";
+  $("run").textContent = state.run ? `pid ${state.run} holds the lock` : "No run holds the lock.";
+  const session = state.session;
+  if (session) {
+    const label = session.n === null ? session.log : `${session.task} session ${session.n}`;
+    const parts = [el("span", "", label + " ")];
+    parts.push(session.running ? badge("running") : badge(state.run ? "ended" : "not running", "ended"));
+    if (session.started) parts.push(el("span", "path started", "started " + session.started));
+    $("session").replaceChildren(...parts);
+  } else {
+    $("session").textContent = "None yet.";
+  }
+  const count = $("open-count");
+  count.textContent = state.questions ? String(state.questions.open) : "";
+  count.toggleAttribute("data-open", Boolean(state.questions?.open));
+  $("error").hidden = !state.error;
+  $("error").textContent = state.error ?? "";
+  if (!state.error) {
+    const key = JSON.stringify(state.tasks.map((t) => [t.id, t.title, t.status, t.state, t.waits]));
+    if (key !== shownTasks) {
+      shownTasks = key;
+      $("tasks").replaceChildren(...state.tasks.map(taskItem));
+      markCurrent();
+    }
+  }
+  const target = docTarget(route());
+  if (target && target.url === shownDoc.url && target.stamp !== shownDoc.stamp) loadDoc(target);
+}
+
+async function refresh() {
+  try {
+    const response = await fetch("/state", { cache: "no-store" });
+    render(await response.json());
+  } catch {
+    $("run").textContent = "The dashboard does not answer.";
+  }
+}
+
+async function poll() {
+  await refresh();
+  setTimeout(poll, 2000);
+}
+
+function stick(pane) {
+  if (pane.follow) pane.scrollTop = pane.scrollHeight;
+}
+
+function append(pane, lines, kind) {
+  const batch = document.createDocumentFragment();
+  for (const line of lines) batch.append(el("div", kind(line), line));
+  pane.append(batch);
+  while (pane.childElementCount > MAX_LOG_LINES) pane.firstElementChild.remove();
+  stick(pane);
+}
+
+for (const pane of [$("log"), $("runlog")]) {
+  pane.follow = true;
+  pane.addEventListener("scroll", () => {
+    pane.follow = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 24;
+  });
+}
+
+const source = new EventSource("/log");
+source.addEventListener("open", () => { $("live").textContent = "following"; $("live").dataset.on = "yes"; });
+source.addEventListener("error", () => { $("live").textContent = "reconnecting"; $("live").dataset.on = "no"; });
+source.addEventListener("log", (event) => {
+  const data = JSON.parse(event.data);
+  const pane = $("log");
+  if (data.reset) {
+    pane.replaceChildren();
+    pane.follow = true;
+    pane.dataset.empty = data.file ? "No assistant text or tool use in this session yet." : "No session log yet.";
+    $("log-file").textContent = data.file ? "logs/" + data.file : "";
+  }
+  append(pane, data.lines, (line) => (line.startsWith("> ") ? "say" : "tool"));
+});
+source.addEventListener("run", (event) => {
+  const data = JSON.parse(event.data);
+  if (data.reset) $("runlog").replaceChildren();
+  append($("runlog"), data.lines, () => "");
+});
+
+window.addEventListener("hashchange", showView);
+refresh().then(() => {
+  showView();
+  setTimeout(poll, 2000);
+});
+</script>
+</body>
+</html>
+"""
 
 
 if __name__ == "__main__":
