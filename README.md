@@ -135,3 +135,7 @@ python3 -I -m unittest discover -s tests
 ```
 
 A fake `claude` on `PATH` stands in for real sessions, so the tests need no account and no network.
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).
