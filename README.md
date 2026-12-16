@@ -60,8 +60,19 @@ claude4ever writes these files in the folder:
 | `claude4ever list [<queue>]` | Shows each task's id, state, and the tasks it waits on. |
 | `claude4ever stop [<queue>]` | Stops before the next session. The running session finishes first. |
 | `claude4ever stop [<queue>] <id>` | Keeps going until task `<id>` can no longer run, then stops. |
+| `claude4ever dashboard [<queue>] [--port N]` | Serves a read-only page for the queue on `127.0.0.1`. Prints the URL. |
 
 A new start deletes a STOP file that would end it at once. Only one run works a queue at a time. When a run is killed, the next start takes over its lock. It also waits for the session the killed run left running, and logs how that session ended.
+
+## Dashboard
+
+`claude4ever dashboard` serves a web page for one queue until you press Ctrl-C. The default URL is `http://127.0.0.1:8484/`. `--port N` picks another port, and `--port 0` takes any free one. The page changes nothing in the queue.
+
+- **Tasks.** Each task in queue order, with its id, its first heading, its state, its Status line and the tasks it waits on. The states are the ones `claude4ever list` shows. Above the tasks, the page shows the pid that holds the run lock, the current session and the number of open items in `QUESTIONS.md`. It reads them again every 2 seconds.
+- **A task.** Click a task to read its file and its `.todo.md`, rendered as HTML. **Questions** renders `QUESTIONS.md`.
+- **Live log.** The session that `logs/run.log` started last, or the newest `logs/*.jsonl` when `run.log` names none, in the form `> text` for what the assistant wrote and `  Name: description` for each tool use. The page shows the last 300 lines of the log, then each new line. When `run.log` starts a new session, the page follows the new log. The end of `run.log` shows under it.
+
+The server answers only on 127.0.0.1. It serves the task files, their `.todo.md` files, `QUESTIONS.md` and the logs, and no other file. Raw HTML in a Markdown file shows as text.
 
 ## Settings
 
