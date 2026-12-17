@@ -9,18 +9,34 @@ import sys
 import threading
 import unittest
 from contextlib import redirect_stderr
+from datetime import datetime, timezone
+from unittest import mock
 
-from helpers import SCRIPT, c4e, temp_folder, write_files
+from helpers import SCRIPT, c4e, task, temp_folder, write_files
 
 
-def assistant(*content):
+def assistant(*content, parent=None, at="2026-12-16T09:00:00.000Z"):
     return json.dumps({
         "type": "assistant",
         "message": {"model": "claude-opus-4-5", "id": "msg_01", "type": "message", "role": "assistant", "content": list(content)},
-        "parent_tool_use_id": None,
+        "parent_tool_use_id": parent,
         "session_id": "6f0c1c52",
         "uuid": "de28d6f5",
+        "timestamp": at,
     })
+
+
+def result(cost, output_tokens):
+    usage = {model: {"outputTokens": tokens, "costBasis": "list"} for model, tokens in output_tokens.items()}
+    return json.dumps({"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": cost, "modelUsage": usage})
+
+
+def utc_hour(hour):
+    return int(datetime(2026, 12, 16, hour, tzinfo=timezone.utc).timestamp())
+
+
+def lines(*events):
+    return "".join(event + "\n" for event in events)
 
 
 def tool(name, **input):
@@ -208,6 +224,114 @@ class StateTest(unittest.TestCase):
         self.assertEqual(state["tasks"], [])
 
 
+STATS_QUEUE = {
+    "00-zero.md": task("done by hand"),
+    "01-one.md": task("built"),
+    "02-two.md": task("built"),
+    "03-three.md": task("built"),
+    "04-four.md": task("in progress"),
+    "05-five.md": task("blocked: 2 sessions ended with the task unbuilt"),
+    "06-six.md": task("not started", depends="05"),
+    "07-seven.md": task("not started", depends="06"),
+    "08-eight.md": task("not started"),
+    "logs/run.log": (
+        "2026-12-16 08:00:00 start 01 session 1\n"
+        "2026-12-16 08:40:00 end 01 session 1 after 40 min: exit 1, usage limit, status in progress\n"
+        "2026-12-16 08:40:00 usage limit: waiting 30 min for the reset\n"
+        "2026-12-16 09:10:00 start 01 session 2\n"
+        "2026-12-16 09:30:00 end 01 session 2 after 20 min: exit 0, ok, status built\n"
+        "2026-12-16 09:30:00 start 02 session 1\n"
+        "2026-12-16 11:30:00 end 02 session 1 after 120 min: exit 0, ok, status built\n"
+        "2026-12-16 11:30:00 start 03 session 1\n"
+        "2026-12-16 12:00:00 end 03 session 1 after 30 min: exit 0, ok, status built\n"
+        "2026-12-16 12:00:00 start 04 session 1\n"
+    ),
+    "logs/01-1.jsonl": lines(
+        assistant(tool("Bash", command="ls"), tool("Read", file_path="/q/01.md"), at="2026-12-16T07:05:00.000Z"),
+        assistant(tool("Agent", description="Explore"), at="2026-12-16T07:10:00.000Z"),
+        assistant(tool("Bash", command="git log"), tool("Bash", command="git diff"), parent="toolu_A", at="2026-12-16T07:20:00.000Z"),
+        result(1.5, {"claude-opus-4-5": 1000}),
+        assistant(text("Waiting for the subagent."), at="2026-12-16T07:35:00.000Z"),
+        result(2.25, {"claude-opus-4-5": 1500, "claude-haiku-4-5": 500}),
+    ),
+    "logs/01-2.jsonl": lines(
+        assistant(tool("Edit", file_path="/q/01.md"), at="2026-12-16T08:15:00.000Z"),
+        assistant(tool("Grep", pattern="Status"), parent="toolu_B", at="2026-12-16T08:16:00.000Z"),
+        result(0.75, {"claude-opus-4-5": 300}),
+    ),
+    "logs/02-1.jsonl": lines(
+        assistant(tool("Agent", description="Build"), tool("Agent", description="Test"), at="2026-12-16T08:40:00.000Z"),
+        "not json",
+        assistant(tool("Bash", command="make"), parent="toolu_C", at="2026-12-16T10:05:00.000Z"),
+        assistant(tool("Read", file_path="/q/02.md"), parent="toolu_D", at="2026-12-16T10:06:00.000Z"),
+        result(3.0, {"claude-opus-4-5": 4000}),
+    ),
+}
+NOW = datetime(2026, 12, 16, 13, 10)
+
+
+def idle(id, state, sessions=(), running=False):
+    return {
+        "id": id, "state": state, "sessions": list(sessions), "minutes": sum(sessions), "running": running, "tools": {},
+        "calls": 0, "main": 0, "subagent": 0, "subagents": 0, "output_tokens": 0, "cost": 0,
+    }
+
+
+class StatsTest(unittest.TestCase):
+    def setUp(self):
+        self.queue = write_files(temp_folder(self), STATS_QUEUE | {"logs/run.pid": f"{os.getpid()}\n"})
+
+    def test_minutes_tool_calls_tokens_and_cost_per_task_and_in_total(self):
+        stats = c4e.queue_stats(self.queue, {}, NOW)
+        one = {
+            "id": "01", "state": "built", "sessions": [40.0, 20.0], "minutes": 60.0, "running": False,
+            "tools": {"Bash": 3, "Read": 1, "Agent": 1, "Edit": 1, "Grep": 1},
+            "calls": 7, "main": 4, "subagent": 3, "subagents": 1, "output_tokens": 2300, "cost": 3.0,
+        }
+        two = {
+            "id": "02", "state": "built", "sessions": [120.0], "minutes": 120.0, "running": False,
+            "tools": {"Agent": 2, "Bash": 1, "Read": 1},
+            "calls": 4, "main": 2, "subagent": 2, "subagents": 2, "output_tokens": 4000, "cost": 3.0,
+        }
+        self.assertEqual(
+            stats["tasks"],
+            [
+                idle("00", "done"), one, two, idle("03", "built", [30.0]), idle("04", "in progress", [70.0], running=True),
+                idle("05", "blocked"), idle("06", "not started"), idle("07", "not started"), idle("08", "not started"),
+            ],
+        )
+        self.assertEqual(
+            stats["totals"],
+            {
+                "tasks": 9, "built": 4, "finished": 3, "average": 70.0, "median": 60.0, "session_minutes": 280.0,
+                "limit_minutes": 30, "calls": 11, "main": 6, "subagent": 5, "subagents": 3, "output_tokens": 6300, "cost": 6.0,
+            },
+        )
+        self.assertEqual(stats["hours"], [[utc_hour(7), 5], [utc_hour(8), 4], [utc_hour(9), 0], [utc_hour(10), 2]])
+
+    def test_the_projection_spreads_the_usage_limit_wait_over_the_finished_tasks(self):
+        # Finished: 01, 02 and 03 in 60 + 120 + 30 min, plus 30 min of usage-limit wait: 80 min a task.
+        # Still to run: 04, which has run 70 min, and 08. 05 is blocked, 06 waits on 05 and 07 on 06.
+        self.assertEqual(
+            c4e.queue_stats(self.queue, {}, NOW)["projection"],
+            {"finished": 3, "left": 2, "average": 80.0, "minutes": 90.0, "hours": 1.5, "finish": "2026-12-16 14:40"},
+        )
+
+    def test_no_projection_before_a_task_has_finished_in_a_session(self):
+        write_files(self.queue, {"logs/run.log": "2026-12-16 12:00:00 start 04 session 1\n"})
+        self.assertEqual(c4e.queue_stats(self.queue, {}, NOW)["projection"], {"finished": 0, "left": 2})
+
+    def test_a_log_that_shrank_is_counted_again_from_its_start(self):
+        counts = {}
+        c4e.queue_stats(self.queue, counts, NOW)
+        write_files(self.queue, {"logs/01-2.jsonl": lines(assistant(tool("Edit", file_path="/q/01.md")), result(0.5, {"opus": 200}))})
+        one = c4e.queue_stats(self.queue, counts, NOW)["tasks"][1]
+        self.assertEqual(
+            (one["tools"], one["subagent"], one["output_tokens"], one["cost"]),
+            ({"Bash": 3, "Read": 1, "Agent": 1, "Edit": 1}, 2, 2200, 2.75),
+        )
+
+
 class ServerTest(unittest.TestCase):
     def setUp(self):
         self.queue = write_files(temp_folder(self), QUEUE)
@@ -252,6 +376,25 @@ class ServerTest(unittest.TestCase):
         status, _, questions = self.get("/questions")
         self.assertEqual(status, 200)
         self.assertIn("<code>git push</code>", questions)
+
+    def test_stats_read_only_the_lines_appended_since_the_last_request(self):
+        def two():
+            status, kind, body = self.get("/stats")
+            self.assertEqual((status, kind), (200, "application/json; charset=utf-8"))
+            row = json.loads(body)["tasks"][1]
+            return row["tools"], row["subagent"], row["output_tokens"], row["cost"]
+
+        with mock.patch.object(c4e.SessionCounts, "add", autospec=True, side_effect=c4e.SessionCounts.add) as parse:
+            self.assertEqual(two(), ({"Read": 1}, 0, 0, 0))
+            parsed = parse.call_count
+            self.assertEqual(two(), ({"Read": 1}, 0, 0, 0))
+            self.assertEqual(parse.call_count, parsed)
+
+            with (self.queue / "logs" / "02-1.jsonl").open("a") as log:
+                log.write(lines(assistant(tool("Bash", command="ls"), parent="toolu_A"), result(4.5, {"opus": 5000})))
+                log.write(assistant(tool("Bash", command="pwd"))[:40])
+            self.assertEqual(two(), ({"Read": 1, "Bash": 1}, 1, 5000, 4.5))
+            self.assertEqual(parse.call_count, parsed + 2)
 
     def test_a_path_that_names_no_task_or_view_is_not_found(self):
         for path in ["/task/99", "/task/README", "/QUESTIONS.md", "/01-first.md", "/logs/run.log", "/task/..%2F..%2Fetc%2Fpasswd", "/../../etc/passwd"]:
