@@ -9,7 +9,7 @@ import sys
 import threading
 import unittest
 from contextlib import redirect_stderr
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from helpers import SCRIPT, c4e, task, temp_folder, write_files
@@ -315,6 +315,13 @@ class StatsTest(unittest.TestCase):
         self.assertEqual(
             c4e.queue_stats(self.queue, {}, NOW)["projection"],
             {"finished": 3, "left": 2, "average": 80.0, "minutes": 90.0, "hours": 1.5, "finish": "2026-12-16 14:40"},
+        )
+
+    def test_a_task_running_longer_than_the_average_does_not_shorten_the_others(self):
+        # 04 has run 100 min, more than the 80 min average: it adds nothing, and 08 still adds 80 min.
+        self.assertEqual(
+            c4e.queue_stats(self.queue, {}, NOW + timedelta(minutes=30))["projection"],
+            {"finished": 3, "left": 2, "average": 80.0, "minutes": 80.0, "hours": 80 / 60, "finish": "2026-12-16 15:00"},
         )
 
     def test_no_projection_before_a_task_has_finished_in_a_session(self):

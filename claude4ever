@@ -972,13 +972,15 @@ def task_stats(task: Task, sessions: list[float], running: bool, files: list[Ses
 
 
 def projection(tasks: list[Task], rows: list[dict], finished: list[float], waited: int, now: datetime) -> dict:
-    """When the tasks still to run are done if each takes what a finished task took on average, usage-limit waits included."""
+    """When the tasks still to run are done if each takes what a finished task took on average, usage-limit waits included.
+    A task that has already run longer than that adds nothing more."""
     left = {task.id for task in still_to_run(tasks)}
     plan = {"finished": len(finished), "left": len(left)}
     if not finished or not left:
         return plan
     average = (sum(finished) + waited) / len(finished)
-    remaining = max(0.0, len(left) * average - sum(row["minutes"] for row in rows if row["id"] in left))
+    spent = {row["id"]: row["minutes"] for row in rows}
+    remaining = sum(max(0.0, average - spent[id]) for id in left)
     finish = now + timedelta(minutes=remaining)
     return plan | {"average": average, "minutes": remaining, "hours": remaining / 60, "finish": f"{finish:%Y-%m-%d %H:%M}"}
 
