@@ -1220,6 +1220,13 @@ DASHBOARD_PAGE = """<!doctype html>
   --built: light-dark(oklch(50% 0.12 230), oklch(78% 0.10 230));
   --blocked: light-dark(oklch(53% 0.18 27), oklch(74% 0.15 27));
   --progress: light-dark(oklch(55% 0.13 70), oklch(82% 0.13 80));
+  --c0: light-dark(oklch(55% 0.14 255), oklch(72% 0.12 255));
+  --c1: light-dark(oklch(66% 0.14 70), oklch(80% 0.13 75));
+  --c2: light-dark(oklch(55% 0.12 150), oklch(76% 0.13 150));
+  --c3: light-dark(oklch(55% 0.16 340), oklch(74% 0.13 340));
+  --c4: light-dark(oklch(58% 0.10 200), oklch(78% 0.09 200));
+  --c5: light-dark(oklch(58% 0.16 30), oklch(74% 0.14 30));
+  --other: light-dark(oklch(76% 0 none), oklch(46% 0 none));
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   line-height: 1.5;
@@ -1367,6 +1374,42 @@ table { inline-size: 100%; border-collapse: collapse; font-size: 0.875rem; }
 th, td { padding-block: 0.4em; padding-inline: 0.6em; border: 1px solid var(--line); text-align: start; vertical-align: top; }
 :is(th, td) code { overflow-wrap: anywhere; }
 th { background: var(--panel); font-weight: 600; }
+
+.stats {
+  display: flex; flex-direction: column; gap: 1.75rem;
+  max-inline-size: 72rem;
+  padding-block: 1rem 4rem; padding-inline: clamp(1rem, 0.5rem + 1.5vw, 2rem);
+}
+.stats h2 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.6rem; margin: 0; font-size: 0.95rem; }
+.outlook { display: flex; flex-direction: column; gap: 0.2rem; }
+.outlook p { margin: 0; }
+.projection { font-size: 1.05rem; font-weight: 600; text-wrap: balance; }
+.projection time { white-space: nowrap; }
+.basis { color: var(--muted); font-size: 0.875rem; }
+.figures { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 9.5rem), 1fr)); gap: 0.5rem; margin: 0; }
+.figures div { padding-block: 0.55rem; padding-inline: 0.8rem; border: 1px solid var(--line); border-radius: 0.5rem; background: var(--panel); }
+.figures dt { color: var(--muted); font-size: 0.75rem; }
+.figures dd { margin: 0; font-size: 1.15rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.figures small { display: block; color: var(--muted); font-size: 0.75rem; font-weight: normal; }
+.chart { display: flex; flex-direction: column; gap: 0.4rem; margin: 0; }
+.chart figcaption { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 1rem; font-size: 0.875rem; font-weight: 600; }
+.chart svg { display: block; overflow: visible; }
+.chart text { fill: var(--muted); font-family: var(--mono); font-size: 11px; }
+.chart .grid { stroke: var(--line); }
+.chart .running { opacity: 0.55; }
+.legend { display: flex; flex-wrap: wrap; gap: 0.2rem 0.9rem; margin: 0; padding: 0; list-style: none; color: var(--muted); font-size: 0.75rem; font-weight: normal; }
+.legend li::before {
+  content: ""; display: inline-block; inline-size: 0.7em; block-size: 0.7em;
+  margin-inline-end: 0.35em; border-radius: 0.15em; background: var(--c);
+}
+.s0 { --c: var(--c0); fill: var(--c0); }
+.s1 { --c: var(--c1); fill: var(--c1); }
+.s2 { --c: var(--c2); fill: var(--c2); }
+.s3 { --c: var(--c3); fill: var(--c3); }
+.s4 { --c: var(--c4); fill: var(--c4); }
+.s5 { --c: var(--c5); fill: var(--c5); }
+.other { --c: var(--other); fill: var(--other); }
+.stats table .num { text-align: end; font-variant-numeric: tabular-nums; white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -1381,6 +1424,7 @@ th { background: var(--panel); font-weight: 600; }
     <p class="views">
       <a id="link-log" href="#/log">Live log</a>
       <a id="link-questions" href="#/questions">Questions <span id="open-count" class="count"></span></a>
+      <a id="link-stats" href="#/stats">Stats</a>
     </p>
   </header>
   <p id="error" class="error" hidden></p>
@@ -1394,6 +1438,36 @@ th { background: var(--panel); font-weight: 600; }
     <div id="runlog" class="log run" role="log" tabindex="0" data-empty="No run.log yet."></div>
   </section>
   <section id="view-doc" hidden><div id="doc" class="doc"></div></section>
+  <section id="view-stats" class="stats" aria-label="Stats" hidden>
+    <h2>Stats <span id="stats-read" class="live"></span></h2>
+    <div class="outlook">
+      <p id="projection" class="projection"></p>
+      <p id="projection-basis" class="basis"></p>
+    </div>
+    <dl id="figures" class="figures"></dl>
+    <figure class="chart">
+      <figcaption>Minutes per task <ul id="legend-minutes" class="legend"></ul></figcaption>
+      <div id="chart-minutes"></div>
+    </figure>
+    <figure class="chart">
+      <figcaption>Tool calls per task <ul id="legend-tools" class="legend"></ul></figcaption>
+      <div id="chart-tools"></div>
+    </figure>
+    <figure class="chart">
+      <figcaption>Tool calls per hour</figcaption>
+      <div id="chart-hours"></div>
+    </figure>
+    <div class="table">
+      <table>
+        <thead><tr>
+          <th>Task</th><th>State</th><th class="num">Sessions</th><th class="num">Minutes</th><th class="num">Tool calls</th>
+          <th class="num">Main</th><th class="num">In subagents</th><th class="num">Subagents</th>
+          <th class="num">Output tokens</th><th class="num">List price</th>
+        </tr></thead>
+        <tbody id="per-task"></tbody>
+      </table>
+    </div>
+  </section>
 </main>
 <script nonce="{nonce}">
 const $ = (id) => document.getElementById(id);
@@ -1419,7 +1493,7 @@ function badge(text, key = text) {
 function route() {
   const [view, ...rest] = location.hash.replace(/^#\\/?/, "").split("/");
   if (view === "task") return { view, id: decodeURIComponent(rest.join("/")) };
-  return { view: view === "questions" ? view : "log" };
+  return { view: view === "questions" || view === "stats" ? view : "log" };
 }
 
 function docTarget(r) {
@@ -1461,12 +1535,16 @@ function markCurrent() {
 function showView() {
   const r = route();
   $("view-log").hidden = r.view !== "log";
-  $("view-doc").hidden = r.view === "log";
+  $("view-stats").hidden = r.view !== "stats";
+  $("view-doc").hidden = r.view === "log" || r.view === "stats";
   markCurrent();
   if (r.view === "log") {
     shownDoc = { url: null, stamp: null };
     stick($("log"));
     stick($("runlog"));
+  } else if (r.view === "stats") {
+    shownDoc = { url: null, stamp: null };
+    loadStats();
   } else {
     loadDoc(docTarget(r));
   }
@@ -1578,6 +1656,237 @@ source.addEventListener("run", (event) => {
   if (data.reset) $("runlog").replaceChildren();
   append($("runlog"), data.lines, () => "");
 });
+
+const SVG = "http://www.w3.org/2000/svg";
+const STATS_MS = 30000;
+const TOP_TOOLS = 5;
+const SERIES = 6;
+const number = new Intl.NumberFormat("en");
+let shownStats = null;
+let statsRequest = 0;
+let statsTimer = 0;
+let chartWidth = 0;
+
+async function loadStats() {
+  clearTimeout(statsTimer);
+  if (route().view !== "stats") return;
+  const request = ++statsRequest;
+  if (!shownStats) $("stats-read").textContent = "reading the logs";
+  let stats = null;
+  try {
+    const response = await fetch("/stats", { cache: "no-store" });
+    if (response.ok) stats = await response.json();
+  } catch {}
+  if (request !== statsRequest || route().view !== "stats") return;
+  if (stats) drawStats(stats);
+  $("stats-read").textContent = stats ? "read " + clock(new Date()) : "The dashboard could not read the stats.";
+  statsTimer = setTimeout(loadStats, STATS_MS);
+}
+
+function pad(n) {
+  return String(n).padStart(2, "0");
+}
+
+function clock(date) {
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function day(date) {
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+function minutes(value) {
+  const whole = Math.round(value);
+  return whole < 60 ? `${whole} min` : `${Math.floor(whole / 60)} h ${whole % 60} min`;
+}
+
+function tokens(value) {
+  return value >= 1e6 ? (value / 1e6).toFixed(2) + " M" : number.format(value);
+}
+
+function plural(count, noun) {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+function svg(tag, attrs, text) {
+  const node = document.createElementNS(SVG, tag);
+  for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function niceTicks(max) {
+  const rough = Math.max(max, 4) / 4;
+  const scale = 10 ** Math.floor(Math.log10(rough));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * scale).find((s) => s >= rough);
+  const ticks = [0];
+  while (ticks.at(-1) < Math.max(max, 1)) ticks.push(ticks.length * step);
+  return ticks;
+}
+
+function legend(list, entries) {
+  list.replaceChildren(...entries.map(([label, series]) => el("li", series, label)));
+}
+
+function figure(label, value, note) {
+  const box = el("div");
+  const dd = el("dd", "", value);
+  if (note) dd.append(el("small", "", note));
+  box.append(el("dt", "", label), dd);
+  return box;
+}
+
+function barChart(box, rows, format) {
+  const width = box.clientWidth;
+  const left = 14 + 7 * Math.max(...rows.map((row) => row.label.length));
+  const right = 104, top = 22, step = 24, thick = 16;
+  const totals = rows.map((row) => row.parts.reduce((sum, part) => sum + part.value, 0));
+  const ticks = niceTicks(Math.max(...totals));
+  const scale = (width - left - right) / ticks.at(-1);
+  const height = top + rows.length * step;
+  const chart = svg("svg", { width, height, viewBox: `0 0 ${width} ${height}` });
+  for (const tick of ticks) {
+    const x = left + tick * scale;
+    chart.append(svg("line", { class: "grid", x1: x, x2: x, y1: top - 6, y2: height }));
+    chart.append(svg("text", { x, y: 10, "text-anchor": "middle" }, number.format(tick)));
+  }
+  rows.forEach((row, i) => {
+    const y = top + i * step + (step - thick) / 2;
+    chart.append(svg("text", { x: left - 8, y: y + thick / 2, "text-anchor": "end", "dominant-baseline": "central" }, row.label));
+    let x = left;
+    for (const part of row.parts) {
+      const bar = svg("rect", { class: part.series, x, y, width: part.value * scale, height: thick });
+      bar.append(svg("title", {}, part.title));
+      chart.append(bar);
+      x += part.value * scale;
+    }
+    chart.append(svg("text", { x: x + 6, y: y + thick / 2, "dominant-baseline": "central" }, format(totals[i], row)));
+  });
+  box.replaceChildren(chart);
+}
+
+function hourChart(box, hours) {
+  const width = box.clientWidth, height = 180;
+  const left = 40, right = 36, top = 8, bottom = 36;
+  const ticks = niceTicks(Math.max(...hours.map(([, calls]) => calls)));
+  const y = (value) => top + (height - top - bottom) * (1 - value / ticks.at(-1));
+  const slot = (width - left - right) / hours.length;
+  const every = [1, 2, 3, 6, 12, 24].find((k) => k * slot >= 48) ?? 24;
+  const days = Math.ceil(84 / (24 * slot));
+  const midnight = hours.findIndex(([hour]) => new Date(hour * 1000).getHours() === 0);
+  const chart = svg("svg", { width, height, viewBox: `0 0 ${width} ${height}` });
+  for (const tick of ticks) {
+    chart.append(svg("line", { class: "grid", x1: left, x2: width - right, y1: y(tick), y2: y(tick) }));
+    chart.append(svg("text", { x: left - 6, y: y(tick), "text-anchor": "end", "dominant-baseline": "central" }, number.format(tick)));
+  }
+  hours.forEach(([hour, calls], i) => {
+    const at = new Date(hour * 1000);
+    const x = left + i * slot;
+    const bar = svg("rect", { class: "s0", x: x + slot * 0.1, y: y(calls), width: Math.max(slot * 0.8, 1), height: y(0) - y(calls) });
+    bar.append(svg("title", {}, `${day(at)} ${pad(at.getHours())}:00, ${plural(calls, "tool call")}`));
+    chart.append(bar);
+    if (at.getHours() % every === 0 && (every < 24 || at.getDate() % days === 0)) {
+      chart.append(svg("line", { class: "grid", x1: x, x2: x, y1: y(0), y2: y(0) + 4 }));
+      chart.append(svg("text", { x, y: y(0) + 15 }, `${pad(at.getHours())}:00`));
+    }
+    const first = i === 0 && (midnight < 0 || midnight * slot >= 84);
+    if (first || (at.getHours() === 0 && at.getDate() % days === 0)) chart.append(svg("text", { x, y: y(0) + 29 }, day(at)));
+  });
+  box.replaceChildren(chart);
+}
+
+function drawProjection(plan) {
+  const left = plural(plan.left, "task") + " still to run.";
+  let line = ["No task is left to run."], basis = "";
+  if (plan.left && !plan.finished) [line, basis] = [["No projection yet: no task has finished in a session."], left];
+  if (plan.left && plan.finished) {
+    const hours = plan.hours < 10 ? plan.hours.toFixed(1) : String(Math.round(plan.hours));
+    line = ["Based on previous times per task, all tasks will be done at ", el("time", "", plan.finish), ` (about ${hours} hours).`];
+    basis = `Average of ${plural(plan.finished, "finished task")}, ${Math.round(plan.average)} min each`
+      + ` with the usage-limit wait spread over them. ${left}`;
+  }
+  $("projection").replaceChildren(...line);
+  $("projection-basis").textContent = basis;
+}
+
+function drawFigures(t) {
+  $("figures").replaceChildren(
+    figure("Tasks built or done", `${t.built} of ${t.tasks}`),
+    t.finished ? figure("Per finished task", minutes(t.average), `median ${minutes(t.median)}, ${plural(t.finished, "task")}`)
+      : figure("Per finished task", "none yet"),
+    figure("Session time", minutes(t.session_minutes)),
+    figure("Usage-limit wait", minutes(t.limit_minutes)),
+    figure("Tool calls", number.format(t.calls), `${number.format(t.main)} main, ${number.format(t.subagent)} in subagents`),
+    figure("Subagents started", number.format(t.subagents)),
+    figure("Output tokens", tokens(t.output_tokens)),
+    figure("Cost at API list price", "$" + t.cost.toFixed(2), "not what a subscription pays"),
+  );
+}
+
+function worked(stats) {
+  return stats.tasks.filter((task) => task.sessions.length || task.calls);
+}
+
+function drawCharts(stats) {
+  chartWidth = $("chart-hours").clientWidth;
+  const tasks = worked(stats);
+  if (!tasks.length) {
+    for (const id of ["legend-minutes", "legend-tools"]) $(id).replaceChildren();
+    for (const id of ["chart-minutes", "chart-tools", "chart-hours"]) $(id).replaceChildren(el("p", "empty", "No session yet."));
+    return;
+  }
+  const sessions = Math.max(...tasks.map((task) => task.sessions.length));
+  legend($("legend-minutes"), Array.from({ length: sessions }, (_, i) => ["session " + (i + 1), "s" + (i % SERIES)]));
+  barChart($("chart-minutes"), tasks.map((task) => ({
+    label: task.id,
+    running: task.running,
+    parts: task.sessions.map((value, i) => ({
+      value,
+      series: "s" + (i % SERIES) + (task.running && i === task.sessions.length - 1 ? " running" : ""),
+      title: `${task.id} session ${i + 1}: ${minutes(value)}`,
+    })),
+  })), (total, row) => minutes(total) + (row.running ? " so far" : ""));
+  const used = {};
+  for (const task of tasks) for (const [name, calls] of Object.entries(task.tools)) used[name] = (used[name] ?? 0) + calls;
+  const top = Object.keys(used).sort((a, b) => used[b] - used[a]).slice(0, TOP_TOOLS);
+  const others = Object.keys(used).length > top.length;
+  legend($("legend-tools"), [...top.map((name, i) => [name, "s" + i]), ...(others ? [["other", "other"]] : [])]);
+  barChart($("chart-tools"), tasks.map((task) => {
+    const calls = top.map((name) => task.tools[name] ?? 0);
+    const other = task.calls - calls.reduce((sum, value) => sum + value, 0);
+    const parts = top.map((name, i) => ({ value: calls[i], series: "s" + i, title: `${task.id} ${name}: ${number.format(calls[i])}` }));
+    return { label: task.id, parts: [...parts, { value: other, series: "other", title: `${task.id} other tools: ${number.format(other)}` }] };
+  }), (total) => number.format(total));
+  if (stats.hours.length) hourChart($("chart-hours"), stats.hours);
+  else $("chart-hours").replaceChildren(el("p", "empty", "No tool call yet."));
+}
+
+function taskRow(task) {
+  const link = el("a", "", task.id);
+  link.href = "#/task/" + encodeURIComponent(task.id);
+  const priced = task.cost || !task.calls;
+  const cells = [
+    task.sessions.length, minutes(task.minutes), number.format(task.calls), number.format(task.main), number.format(task.subagent),
+    number.format(task.subagents), priced ? number.format(task.output_tokens) : "–", priced ? "$" + task.cost.toFixed(2) : "–",
+  ];
+  const row = el("tr");
+  row.append(el("td"), el("td"), ...cells.map((value) => el("td", "num", String(value))));
+  row.cells[0].append(link);
+  row.cells[1].append(badge(task.state));
+  return row;
+}
+
+function drawStats(stats) {
+  shownStats = stats;
+  drawProjection(stats.projection);
+  drawFigures(stats.totals);
+  drawCharts(stats);
+  $("per-task").replaceChildren(...worked(stats).map(taskRow));
+}
+
+new ResizeObserver(() => {
+  if (shownStats && !$("view-stats").hidden && $("chart-hours").clientWidth !== chartWidth) drawCharts(shownStats);
+}).observe($("view-stats"));
 
 window.addEventListener("hashchange", showView);
 refresh().then(() => {

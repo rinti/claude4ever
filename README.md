@@ -95,8 +95,15 @@ The page is at `http://127.0.0.1:8484/` until you press Ctrl-C. `--port N` picks
 - **Tasks**: each task in queue order, with its title, state, Status line and the tasks it waits on, as `claude4ever list` shows them. Above the list: whether a run holds the lock, the current session, and the number of open items in `QUESTIONS.md`. The page reads them again every 2 seconds.
 - **A task**: click it to read the task file and its `.todo.md`, rendered as HTML. **Questions** renders `QUESTIONS.md`.
 - **Live log**: the current session, with `> text` for what the assistant writes and `  Name: description` for each tool use. A tool use with no description and no file path, such as most `Bash` calls of a subagent, is left out. It starts with the last 300 lines and follows new ones. When a new session starts, it follows the new log. The end of `run.log` shows under it.
+- **Stats**: figures for the run so far, read again every 30 seconds while the view is open.
+  - Per task: sessions, minutes, tool calls by tool, calls in the main session and in subagents, subagents started, output tokens and cost.
+  - In total: tasks built or done, the average and median minutes of a finished task, session time, usage-limit wait, and the same counts.
+  - Charts: minutes per task by session, tool calls per task by tool, and tool calls per hour.
 
-The page changes nothing. The server answers only on 127.0.0.1, and it serves only the task files, their todo files, `QUESTIONS.md` and the logs. Raw HTML in a Markdown file shows as text.
+  Minutes come from the start and end lines in `run.log`, and a running session counts up to now. Tokens and cost come from the last `result` line of each session log, so a running session adds them once it writes one. The cost is the API list price the logs report, not what a subscription pays. The server reads each session log once, then only the lines added since the last read.
+- **Projection**: the top of Stats says "Based on previous times per task, all tasks will be done at YYYY-MM-DD HH:MM (about X hours)". The time per task is the mean of the tasks that finished in a session, with the usage-limit wait spread over them. The remaining time is that mean for each task still to run, less the minutes those tasks have run so far. A task still to run is not built, done or blocked, and does not wait on a blocked task. Until a task has finished, Stats shows no projection.
+
+The page changes nothing. The server answers only on 127.0.0.1, and it serves only the task files, their todo files, `QUESTIONS.md`, the logs and the figures it counts from them. Raw HTML in a Markdown file shows as text.
 
 ## Settings
 
