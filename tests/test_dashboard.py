@@ -126,7 +126,7 @@ class LogTest(unittest.TestCase):
             assistant({"type": "thinking", "thinking": "", "signature": "CAQSjgYK"}),
             assistant(text("Fresh start (this is session 25-1).\nSetting status.")),
             assistant(tool("Bash", command="ls", description="List the queue"), tool("Read", file_path="/q/25.md")),
-            assistant(tool("TodoWrite", todos=[]), tool("Edit", description="", file_path="/q/25.md")),
+            assistant(tool("Edit", description=None, file_path="/q/26.md"), tool("Grep", description=7)),
             json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "ok"}]}}),
             json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "Done."}),
             '{"type":"assistant","message":{"content":[{"type":"text","te',
@@ -137,10 +137,19 @@ class LogTest(unittest.TestCase):
                 "> Fresh start (this is session 25-1).\nSetting status.",
                 "  Bash: List the queue",
                 "  Read: /q/25.md",
-                "  TodoWrite: ",
-                "  Edit: ",
+                "  Edit: /q/26.md",
+                "  Grep: 7",
             ],
         )
+
+    def test_a_tool_use_with_no_description_or_file_path_is_left_out(self):
+        lines = [
+            assistant(tool("Bash", command="git status"), text("Checked.")),
+            assistant(tool("TodoWrite", todos=[]), tool("Edit", description="", file_path="/q/25.md")),
+            assistant(tool("ToolSearch", query="select:Monitor", description=None, file_path=False)),
+            assistant(tool("SubagentHandback", message="Done."), tool("Read", file_path="/q/25.md")),
+        ]
+        self.assertEqual(c4e.formatted(lines), ["> Checked.", "  Read: /q/25.md"])
 
 
 class StateTest(unittest.TestCase):

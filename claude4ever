@@ -710,7 +710,13 @@ def md_emphasis(text: str) -> str:
 
 
 def log_entries(line: str) -> list[str]:
-    """What `jq -r 'select(.type=="assistant") | .message.content[]? | ...'` prints for one stream-json line."""
+    """What this jq filter prints for one stream-json line:
+
+    select(.type=="assistant") | .message.content[]?
+    | if .type=="text" then "> \\(.text)"
+      elif .type=="tool_use" then (.input.description // .input.file_path // "") as $d | select($d != "") | "  \\(.name): \\($d)"
+      else empty end
+    """
     try:
         event = json.loads(line)
     except ValueError:
@@ -725,7 +731,8 @@ def log_entries(line: str) -> list[str]:
             args = item.get("input") if isinstance(item.get("input"), dict) else {}
             # jq's `a // b` skips only null and false.
             detail = next((v for v in (args.get("description"), args.get("file_path")) if v is not None and v is not False), "")
-            entries.append(f"  {jq_string(item.get('name'))}: {jq_string(detail)}")
+            if detail != "":
+                entries.append(f"  {jq_string(item.get('name'))}: {jq_string(detail)}")
         elif item.get("type") == "text":
             entries.append(f"> {jq_string(item.get('text'))}")
     return entries

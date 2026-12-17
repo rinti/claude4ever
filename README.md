@@ -94,7 +94,7 @@ The page is at `http://127.0.0.1:8484/` until you press Ctrl-C. `--port N` picks
 
 - **Tasks**: each task in queue order, with its title, state, Status line and the tasks it waits on, as `claude4ever list` shows them. Above the list: whether a run holds the lock, the current session, and the number of open items in `QUESTIONS.md`. The page reads them again every 2 seconds.
 - **A task**: click it to read the task file and its `.todo.md`, rendered as HTML. **Questions** renders `QUESTIONS.md`.
-- **Live log**: the current session, with `> text` for what the assistant writes and `  Name: description` for each tool use. It starts with the last 300 lines and follows new ones. When a new session starts, it follows the new log. The end of `run.log` shows under it.
+- **Live log**: the current session, with `> text` for what the assistant writes and `  Name: description` for each tool use. A tool use with no description and no file path, such as most `Bash` calls of a subagent, is left out. It starts with the last 300 lines and follows new ones. When a new session starts, it follows the new log. The end of `run.log` shows under it.
 
 The page changes nothing. The server answers only on 127.0.0.1, and it serves only the task files, their todo files, `QUESTIONS.md` and the logs. Raw HTML in a Markdown file shows as text.
 
