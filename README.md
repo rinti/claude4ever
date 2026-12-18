@@ -125,7 +125,7 @@ Set `skill = ""` unless you use the pstack plugin, whose `/pstack:poteto-mode` i
 - **It ends with the task unbuilt**: the next session continues from the task's `.todo.md`. After two such sessions (`sessions_per_task`), the task is blocked and gets an item in `QUESTIONS.md`.
 - **It hits a usage limit**:
   - Usually the session waits for the reset itself (`CLAUDE_CODE_RETRY_WATCHDOG=1`).
-  - When the session ends on the limit anyway, as it does on a spend limit, claude4ever sleeps until the reset time in the message, or 30 minutes when the message gives none.
+  - When the session ends on the limit anyway, as it does on a spend limit, claude4ever sleeps until the limits that refused the session reset, by the `rate_limit_event` lines of its log. When two limits refused it, such as the 5-hour and the weekly limit, it waits for the later reset. A log without such a line leaves the time to the message, and a message without a time to 30 minutes.
   - A limit counts as neither an error nor a session.
 - **It ends in an error, such as an expired login, or in less than 10 minutes with the task unbuilt**: claude4ever waits 20 minutes and tries again. After six errors in a row, it stops and writes an item.
 

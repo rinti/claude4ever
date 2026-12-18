@@ -158,6 +158,9 @@ type Outcome = Ok | Error | Limit
 
 def read_outcome(log: Path, unread_wait: int, now: datetime | None = None) -> Outcome:
     result = None
+    # When the limits that refused a request reset, as unix seconds. The message words a weekly reset
+    # with a weekday ("resets Wed 9pm"), which the text alone cannot place.
+    refused_until = 0
     if log.exists():
         with log.open(encoding="utf-8", errors="replace") as lines:
             for line in lines:
@@ -166,11 +169,21 @@ def read_outcome(log: Path, unread_wait: int, now: datetime | None = None) -> Ou
                         result = json.loads(line)
                     except ValueError:
                         continue
+                elif '"type":"rate_limit_event"' in line and '"status":"rejected"' in line:
+                    try:
+                        info = json.loads(line)["rate_limit_info"]
+                    except (ValueError, KeyError):
+                        continue
+                    if info.get("status") == "rejected" and isinstance(info.get("resetsAt"), int):
+                        refused_until = max(refused_until, info["resetsAt"])
     if result is None:
         return Error("the log has no result")
     text = str(result.get("result"))
     # Checked first: the spend limit ends a session with subtype success and is_error.
     if result.get("api_error") == "usage_limit_reached" or re.search(r"limit\b.* resets ", text):
+        left = refused_until - (now or datetime.now()).timestamp()
+        if left > 0:
+            return Limit(max(60, int(left) + 120))
         return Limit(seconds_to_reset(text, unread_wait, now))
     if result.get("is_error") or result.get("subtype") != "success":
         return Error(f"{result.get('subtype')} {text[:300]}")
